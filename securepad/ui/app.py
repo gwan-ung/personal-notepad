@@ -1,0 +1,616 @@
+"""tkinter 편집기 화면: 볼트 생성 / 잠금 해제 / 탭 편집기."""
+from __future__ import annotations
+
+import sys
+import tkinter as tk
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from tkinter import messagebox, simpledialog, ttk
+
+from securepad import settings as settings_mod
+from securepad.clipboard import ClipboardBackend, ClipboardGuard, default_backend
+from securepad.idle import IdleTimer
+from securepad.vault import Corrupted, Note, NoteEntry, Vault, VaultError, is_vault
+
+APP_TITLE = "보안 노트패드"
+EMPTY_HINT = "노트가 없습니다. Ctrl+N으로 새 노트를 만드세요."
+IDLE_CHECK_MS = 5000
+
+
+@dataclass
+class Tab:
+    note: Note
+    text: tk.Text
+    dirty: bool = False
+
+
+def _editor_font() -> tuple[str, int] | str:
+    return ("Consolas", 11) if sys.platform == "win32" else "TkFixedFont"
+
+
+class App:
+    def __init__(
+        self,
+        root: tk.Tk,
+        vault_dir: Path,
+        settings_path: Path,
+        clipboard_backend: ClipboardBackend | None = None,
+        idle_check_ms: int = IDLE_CHECK_MS,
+        ask: Callable[..., object] | None = None,
+    ) -> None:
+        self.root = root
+        self.vault_dir = vault_dir
+        self.settings_path = settings_path
+        self.settings = settings_mod.load(settings_path)
+        self.vault: Vault | None = None
+        self.tabs: dict[str, Tab] = {}  # notebook 탭 위젯 이름 -> Tab
+        self.entries: list[NoteEntry] = []
+        self.pending_warning: str | None = None
+        self._idle_check_ms = idle_check_ms
+        self._idle_job: str | None = None
+        self._ask = ask  # 테스트에서 대화상자를 대신할 수 있게
+        self.idle = IdleTimer(self.settings.lock_minutes * 60)
+        self.clipboard = ClipboardGuard(
+            clipboard_backend or default_backend(root),
+            lambda ms, fn: root.after(ms, fn),
+            self.settings.clipboard_seconds,
+        )
+        self._content: ttk.Frame | None = None
+
+        root.title(APP_TITLE)
+        root.geometry("1000x640")
+        root.minsize(640, 400)
+        root.protocol("WM_DELETE_WINDOW", self.quit)
+        for sequence in ("<Key>", "<Button>", "<Motion>", "<MouseWheel>"):
+            root.bind_all(sequence, lambda _e: self.idle.touch(), add="+")
+
+        if is_vault(vault_dir):
+            self.show_unlock()
+        else:
+            self.show_setup()
+
+    # ---- 공통 ---------------------------------------------------------------
+    def _reset_content(self) -> ttk.Frame:
+        if self._content is not None:
+            self._content.destroy()
+        self.root.config(menu=tk.Menu(self.root))
+        self._content = ttk.Frame(self.root, padding=0)
+        self._content.pack(fill="both", expand=True)
+        return self._content
+
+    def _confirm(self, kind: str, title: str, message: str) -> object:
+        if self._ask is not None:
+            return self._ask(kind, title, message)
+        return getattr(messagebox, kind)(title, message, parent=self.root)
+
+    def _error(self, message: str) -> None:
+        if self._ask is not None:
+            self._ask("showerror", APP_TITLE, message)
+        else:
+            messagebox.showerror(APP_TITLE, message, parent=self.root)
+
+    def _password_form(self, heading: str, labels: list[str], button: str, on_submit: Callable[..., None]) -> None:
+        frame = self._reset_content()
+        box = ttk.Frame(frame, padding=24)
+        box.place(relx=0.5, rely=0.42, anchor="center")
+        ttk.Label(box, text=heading, font=("TkDefaultFont", 14, "bold")).grid(row=0, column=0, columnspan=2, pady=(0, 12))
+        entries: list[ttk.Entry] = []
+        for i, label in enumerate(labels, start=1):
+            ttk.Label(box, text=label).grid(row=i, column=0, sticky="e", padx=(0, 8), pady=4)
+            entry = ttk.Entry(box, show="•", width=32)
+            entry.grid(row=i, column=1, pady=4)
+            entries.append(entry)
+        self.form_error = ttk.Label(box, text="", foreground="#b00020")
+        self.form_error.grid(row=len(labels) + 1, column=0, columnspan=2, pady=(6, 0))
+
+        def submit(_event: object = None) -> None:
+            self.root.config(cursor="watch")
+            self.root.update_idletasks()
+            try:
+                on_submit(*[e.get() for e in entries])
+            except VaultError as exc:
+                self.form_error.config(text=str(exc))
+                for e in entries:
+                    e.delete(0, "end")
+                entries[0].focus_set()
+            finally:
+                self.root.config(cursor="")
+
+        ttk.Button(box, text=button, command=submit).grid(row=len(labels) + 2, column=0, columnspan=2, pady=(12, 0))
+        for e in entries:
+            e.bind("<Return>", submit)
+        entries[0].focus_set()
+        self.form_entries = entries
+        self.form_submit = submit
+
+    # ---- 볼트 생성 / 잠금 해제 ----------------------------------------------
+    def show_setup(self) -> None:
+        self.screen = "setup"
+        self._password_form(
+            "새 볼트 만들기",
+            ["마스터 비밀번호 (10자 이상)", "비밀번호 확인"],
+            "볼트 만들기",
+            self._create_vault,
+        )
+
+    def _create_vault(self, password: str, confirm: str) -> None:
+        self.vault = Vault.create(self.vault_dir, password, confirm)
+        self.show_editor()
+
+    def show_unlock(self) -> None:
+        self.screen = "unlock"
+        self._stop_idle_check()
+        self._password_form("볼트 잠금 해제", ["마스터 비밀번호"], "잠금 해제", self._unlock)
+
+    def _unlock(self, password: str) -> None:
+        self.vault = Vault.unlock(self.vault_dir, password)
+        self.show_editor()
+        if self.pending_warning:
+            warning, self.pending_warning = self.pending_warning, None
+            self._error(warning)
+
+    # ---- 편집기 ---------------------------------------------------------------
+    def show_editor(self) -> None:
+        self.screen = "editor"
+        self.tabs.clear()
+        frame = self._reset_content()
+        self._build_menu()
+
+        panes = ttk.PanedWindow(frame, orient="horizontal")
+        panes.pack(fill="both", expand=True)
+
+        left = ttk.Frame(panes, padding=(6, 6, 0, 6))
+        ttk.Label(left, text="노트").pack(anchor="w")
+        self.note_list = tk.Listbox(left, activestyle="none", exportselection=False, width=28)
+        self.note_list.pack(fill="both", expand=True)
+        self.note_list.bind("<<ListboxSelect>>", self._on_list_select)
+        panes.add(left, weight=1)
+
+        right = ttk.Frame(panes, padding=6)
+        self.notebook = ttk.Notebook(right)
+        self.notebook.pack(fill="both", expand=True)
+        self.empty_label = ttk.Label(right, text=EMPTY_HINT, foreground="#666")
+        self.find_bar = ttk.Frame(right)
+        ttk.Label(self.find_bar, text="찾기").pack(side="left")
+        self.find_entry = ttk.Entry(self.find_bar, width=30)
+        self.find_entry.pack(side="left", padx=4)
+        self.find_entry.bind("<Return>", lambda _e: self.find_next())
+        self.find_entry.bind("<Escape>", lambda _e: self.hide_find())
+        ttk.Button(self.find_bar, text="다음", command=self.find_next).pack(side="left")
+        ttk.Button(self.find_bar, text="닫기", command=self.hide_find).pack(side="left", padx=4)
+        panes.add(right, weight=4)
+
+        self.status = ttk.Label(frame, text="", anchor="w", padding=(6, 2))
+        self.status.pack(fill="x", side="bottom")
+
+        keys = {
+            "<Control-n>": self.new_note,
+            "<Control-s>": self.save_current,
+            "<Control-w>": self.close_current_tab,
+            "<Control-f>": self.show_find,
+            "<Control-l>": self.lock,
+            "<F2>": self.rename_current,
+        }
+        for seq, fn in keys.items():
+            frame.bind_all(seq, lambda _e, fn=fn: (fn(), "break")[1])
+        frame.bind("<Destroy>", lambda _e: [self.root.unbind_all(s) for s in keys], add="+")
+
+        self.refresh_list()
+        self.idle.timeout_seconds = self.settings.lock_minutes * 60
+        self.idle.touch()
+        self._schedule_idle_check()
+
+    def _build_menu(self) -> None:
+        menu = tk.Menu(self.root)
+        file_menu = tk.Menu(menu, tearoff=False)
+        file_menu.add_command(label="새 노트", accelerator="Ctrl+N", command=self.new_note)
+        file_menu.add_command(label="저장", accelerator="Ctrl+S", command=self.save_current)
+        file_menu.add_command(label="모두 저장", command=self.save_all)
+        file_menu.add_command(label="제목 변경", accelerator="F2", command=self.rename_current)
+        file_menu.add_command(label="탭 닫기", accelerator="Ctrl+W", command=self.close_current_tab)
+        file_menu.add_command(label="노트 삭제", command=self.delete_current)
+        file_menu.add_separator()
+        file_menu.add_command(label="잠금", accelerator="Ctrl+L", command=self.lock)
+        file_menu.add_command(label="종료", command=self.quit)
+        menu.add_cascade(label="파일", menu=file_menu)
+        edit_menu = tk.Menu(menu, tearoff=False)
+        edit_menu.add_command(label="찾기", accelerator="Ctrl+F", command=self.show_find)
+        menu.add_cascade(label="편집", menu=edit_menu)
+        settings_menu = tk.Menu(menu, tearoff=False)
+        settings_menu.add_command(label="설정…", command=self.open_settings)
+        settings_menu.add_command(label="마스터 비밀번호 변경…", command=self.open_change_password)
+        menu.add_cascade(label="설정", menu=settings_menu)
+        self.root.config(menu=menu)
+
+    def _set_status(self, message: str) -> None:
+        if self.screen == "editor":
+            self.status.config(text=message)
+
+    def refresh_list(self) -> None:
+        assert self.vault is not None
+        self.entries = self.vault.list_notes()
+        self.note_list.delete(0, "end")
+        for entry in self.entries:
+            self.note_list.insert("end", entry.title or "(제목 없음)")
+            if entry.corrupted:
+                self.note_list.itemconfig("end", foreground="#b00020")
+        self._update_empty_state()
+
+    def _update_empty_state(self) -> None:
+        if not self.entries and not self.tabs:
+            self.empty_label.place(relx=0.5, rely=0.4, anchor="center")
+        else:
+            self.empty_label.place_forget()
+
+    # ---- 탭 -------------------------------------------------------------------
+    def _tab_for_note(self, note_id: str) -> str | None:
+        for name, tab in self.tabs.items():
+            if tab.note.id == note_id:
+                return name
+        return None
+
+    def current_tab(self) -> tuple[str, Tab] | None:
+        name = self.notebook.select()
+        return (name, self.tabs[name]) if name in self.tabs else None
+
+    def _label(self, tab: Tab) -> str:
+        title = tab.note.title or "(제목 없음)"
+        return f"{title} *" if tab.dirty else title
+
+    def _refresh_tab_label(self, name: str) -> None:
+        self.notebook.tab(name, text=self._label(self.tabs[name]))
+
+    def open_tab(self, note: Note, dirty: bool = False) -> str:
+        container = ttk.Frame(self.notebook)
+        text = tk.Text(container, wrap="none", undo=True, font=_editor_font())
+        yscroll = ttk.Scrollbar(container, orient="vertical", command=text.yview)
+        xscroll = ttk.Scrollbar(container, orient="horizontal", command=text.xview)
+        text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        text.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        container.rowconfigure(0, weight=1)
+        container.columnconfigure(0, weight=1)
+        text.insert("1.0", note.body)
+        text.edit_reset()
+        text.edit_modified(False)
+        text.tag_configure("found", background="#ffe08a")
+
+        self.notebook.add(container, text="")
+        name = str(container)
+        self.tabs[name] = Tab(note=note, text=text, dirty=dirty)
+        self._refresh_tab_label(name)
+        text.bind("<<Modified>>", lambda _e, n=name: self._on_modified(n))
+        text.bind("<<Copy>>", lambda _e: self.copy_selection(cut=False))
+        text.bind("<<Cut>>", lambda _e: self.copy_selection(cut=True))
+        self.notebook.select(name)
+        text.focus_set()
+        self._update_empty_state()
+        return name
+
+    def _on_modified(self, name: str) -> None:
+        tab = self.tabs.get(name)
+        if tab is None or not tab.text.edit_modified():
+            return
+        tab.text.edit_modified(False)
+        if not tab.dirty:
+            tab.dirty = True
+            self._refresh_tab_label(name)
+
+    def _on_list_select(self, _event: object = None) -> None:
+        selection = self.note_list.curselection()
+        if selection:
+            self.open_note(self.entries[selection[0]].id)
+
+    def open_note(self, note_id: str) -> None:
+        existing = self._tab_for_note(note_id)
+        if existing:
+            self.notebook.select(existing)
+            return
+        assert self.vault is not None
+        try:
+            note = self.vault.load_note(note_id)
+        except Corrupted:
+            self._error("이 노트 파일이 손상되어 열 수 없습니다. 다른 노트에는 영향이 없습니다.")
+            return
+        except VaultError as exc:
+            self._error(str(exc))
+            return
+        self.open_tab(note)
+
+    def new_note(self) -> None:
+        count = sum(1 for t in self.tabs.values() if t.note.id is None) + 1
+        self.open_tab(Note(id=None, title=f"새 노트 {count}", body=""), dirty=True)
+
+    def _save_tab(self, name: str) -> None:
+        assert self.vault is not None
+        tab = self.tabs[name]
+        tab.note.body = tab.text.get("1.0", "end-1c")
+        tab.note = self.vault.save_note(tab.note)
+        tab.dirty = False
+        self._refresh_tab_label(name)
+
+    def save_current(self) -> None:
+        current = self.current_tab()
+        if current is None:
+            return
+        try:
+            self._save_tab(current[0])
+        except (OSError, VaultError) as exc:
+            self._error(f"저장하지 못했습니다: {exc}")
+            return
+        self.refresh_list()
+        self._set_status("암호화해 저장했습니다")
+
+    def save_all(self) -> list[str]:
+        """저장에 실패한 노트 제목 목록을 돌려준다."""
+        failed = []
+        for name, tab in list(self.tabs.items()):
+            if tab.dirty:
+                try:
+                    self._save_tab(name)
+                except (OSError, VaultError):
+                    failed.append(tab.note.title)
+        if self.screen == "editor" and self.vault and not self.vault.is_locked:
+            self.refresh_list()
+        return failed
+
+    def _confirm_discard(self, tabs: list[Tab]) -> bool:
+        """미저장 탭이 있으면 저장 여부를 묻는다. 진행해도 되면 True."""
+        dirty = [t for t in tabs if t.dirty]
+        if not dirty:
+            return True
+        answer = self._confirm(
+            "askyesnocancel",
+            APP_TITLE,
+            f"저장하지 않은 노트가 {len(dirty)}개 있습니다. 저장할까요?",
+        )
+        if answer is None:
+            return False
+        if answer:
+            for name, tab in list(self.tabs.items()):
+                if tab in dirty:
+                    try:
+                        self._save_tab(name)
+                    except (OSError, VaultError) as exc:
+                        self._error(f"저장하지 못했습니다: {exc}")
+                        return False
+        return True
+
+    def close_current_tab(self) -> None:
+        current = self.current_tab()
+        if current is None:
+            return
+        name, tab = current
+        if not self._confirm_discard([tab]):
+            return
+        self.notebook.forget(name)
+        self.root.nametowidget(name).destroy()
+        del self.tabs[name]
+        self.refresh_list()
+
+    def rename_current(self) -> None:
+        current = self.current_tab()
+        if current is None:
+            return
+        name, tab = current
+        if self._ask is not None:
+            new_title = self._ask("askstring", "제목 변경", tab.note.title)
+        else:
+            new_title = simpledialog.askstring("제목 변경", "새 제목", initialvalue=tab.note.title, parent=self.root)
+        if new_title is None or not str(new_title).strip() or new_title == tab.note.title:
+            return
+        tab.note.title = str(new_title).strip()
+        tab.dirty = True
+        self._refresh_tab_label(name)
+
+    def delete_current(self) -> None:
+        current = self.current_tab()
+        if current is None:
+            return
+        name, tab = current
+        if not self._confirm("askyesno", APP_TITLE, f"'{tab.note.title}' 노트를 삭제할까요? 되돌릴 수 없습니다."):
+            return
+        assert self.vault is not None
+        if tab.note.id is not None:
+            try:
+                self.vault.delete_note(tab.note.id)
+            except VaultError as exc:
+                self._error(str(exc))
+                return
+        self.notebook.forget(name)
+        self.root.nametowidget(name).destroy()
+        del self.tabs[name]
+        self.refresh_list()
+        self._set_status("노트를 삭제했습니다")
+
+    # ---- 찾기 -----------------------------------------------------------------
+    def show_find(self) -> None:
+        self.find_bar.pack(fill="x", pady=(6, 0))
+        self.find_entry.focus_set()
+        self.find_entry.select_range(0, "end")
+
+    def hide_find(self) -> None:
+        self.find_bar.pack_forget()
+        current = self.current_tab()
+        if current:
+            current[1].text.tag_remove("found", "1.0", "end")
+            current[1].text.focus_set()
+
+    def find_next(self) -> bool:
+        current = self.current_tab()
+        query = self.find_entry.get()
+        if current is None or not query:
+            return False
+        text = current[1].text
+        text.tag_remove("found", "1.0", "end")
+        start = text.index("insert")
+        pos = text.search(query, start, stopindex="end", nocase=True) or text.search(
+            query, "1.0", stopindex="end", nocase=True
+        )
+        if not pos:
+            self._set_status(f"'{query}'을(를) 찾을 수 없습니다")
+            return False
+        end = f"{pos}+{len(query)}c"
+        text.tag_add("found", pos, end)
+        text.mark_set("insert", end)
+        text.see(pos)
+        self._set_status("")
+        return True
+
+    # ---- 클립보드 ------------------------------------------------------------
+    def copy_selection(self, cut: bool) -> str:
+        current = self.current_tab()
+        if current is None:
+            return "break"
+        text = current[1].text
+        try:
+            selected = text.get("sel.first", "sel.last")
+        except tk.TclError:
+            return "break"
+        try:
+            self.clipboard.copy(selected)
+        except OSError as exc:
+            self._error(str(exc))
+            return "break"
+        if cut:
+            text.delete("sel.first", "sel.last")
+        self._set_status(f"복사했습니다. {self.clipboard.seconds}초 뒤 클립보드에서 지워집니다")
+        return "break"
+
+    # ---- 잠금 / 종료 -----------------------------------------------------------
+    def _schedule_idle_check(self) -> None:
+        self._stop_idle_check()
+        self._idle_job = self.root.after(self._idle_check_ms, self._idle_check)
+
+    def _stop_idle_check(self) -> None:
+        if self._idle_job is not None:
+            self.root.after_cancel(self._idle_job)
+            self._idle_job = None
+
+    def _idle_check(self) -> None:
+        self._idle_job = None
+        if self.screen != "editor":
+            return
+        if self.idle.expired():
+            self.lock(auto=True)
+        else:
+            self._schedule_idle_check()
+
+    def lock(self, auto: bool = False) -> None:
+        if self.screen != "editor" or self.vault is None:
+            return
+        failed = self.save_all()
+        if failed and not auto:
+            self._error(f"저장하지 못한 노트가 있어 잠그지 않았습니다: {', '.join(failed)}")
+            return
+        if failed:
+            self.pending_warning = f"자동 잠금 전에 저장하지 못한 노트가 있어 변경 내용이 사라졌습니다: {', '.join(failed)}"
+        self.clipboard.clear_now()
+        self.vault.lock()
+        self.vault = None
+        self.tabs.clear()  # 평문 노트를 메모리에 남기지 않도록 참조를 끊는다
+        self.entries = []
+        self.show_unlock()
+
+    def quit(self) -> None:
+        if self.screen == "editor" and not self._confirm_discard(list(self.tabs.values())):
+            return
+        self._stop_idle_check()
+        try:
+            self.clipboard.clear_now()
+        except OSError:
+            pass
+        if self.vault is not None:
+            self.vault.lock()
+        self.root.destroy()
+
+    # ---- 설정 / 비밀번호 변경 -------------------------------------------------
+    def apply_settings(self, lock_minutes: int, clipboard_seconds: int) -> None:
+        new = settings_mod.Settings(lock_minutes=lock_minutes, clipboard_seconds=clipboard_seconds).validated()
+        settings_mod.save(self.settings_path, new)
+        self.settings = new
+        self.idle.timeout_seconds = new.lock_minutes * 60
+        self.clipboard.seconds = new.clipboard_seconds
+
+    def open_settings(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("설정")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack()
+        lock_var = tk.StringVar(value=str(self.settings.lock_minutes))
+        clip_var = tk.StringVar(value=str(self.settings.clipboard_seconds))
+        lo, hi = settings_mod.LOCK_MINUTES_RANGE
+        clo, chi = settings_mod.CLIPBOARD_SECONDS_RANGE
+        ttk.Label(body, text=f"자동 잠금 (분, {lo}~{hi})").grid(row=0, column=0, sticky="e", padx=(0, 8), pady=4)
+        ttk.Spinbox(body, from_=lo, to=hi, textvariable=lock_var, width=8).grid(row=0, column=1, pady=4)
+        ttk.Label(body, text=f"클립보드 삭제 (초, {clo}~{chi})").grid(row=1, column=0, sticky="e", padx=(0, 8), pady=4)
+        ttk.Spinbox(body, from_=clo, to=chi, textvariable=clip_var, width=8).grid(row=1, column=1, pady=4)
+        error = ttk.Label(body, text="", foreground="#b00020")
+        error.grid(row=2, column=0, columnspan=2)
+
+        def save() -> None:
+            try:
+                self.apply_settings(int(lock_var.get()), int(clip_var.get()))
+            except ValueError as exc:
+                message = str(exc)
+                error.config(text=message if "사이" in message else "숫자를 입력하세요")
+                return
+            except OSError as exc:
+                error.config(text=f"설정을 저장하지 못했습니다: {exc}")
+                return
+            dialog.destroy()
+
+        ttk.Button(body, text="저장", command=save).grid(row=3, column=0, columnspan=2, pady=(10, 0))
+        dialog.grab_set()
+
+    def open_change_password(self) -> None:
+        dialog = tk.Toplevel(self.root)
+        dialog.title("마스터 비밀번호 변경")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=16)
+        body.pack()
+        entries = []
+        for i, label in enumerate(["현재 비밀번호", "새 비밀번호 (10자 이상)", "새 비밀번호 확인"]):
+            ttk.Label(body, text=label).grid(row=i, column=0, sticky="e", padx=(0, 8), pady=4)
+            entry = ttk.Entry(body, show="•", width=28)
+            entry.grid(row=i, column=1, pady=4)
+            entries.append(entry)
+        error = ttk.Label(body, text="", foreground="#b00020")
+        error.grid(row=3, column=0, columnspan=2)
+
+        def submit() -> None:
+            assert self.vault is not None
+            dialog.config(cursor="watch")
+            dialog.update_idletasks()
+            try:
+                self.vault.change_password(*[e.get() for e in entries])
+            except (VaultError, OSError) as exc:
+                error.config(text=str(exc))
+                return
+            finally:
+                if dialog.winfo_exists():
+                    dialog.config(cursor="")
+            dialog.destroy()
+            self._set_status("마스터 비밀번호를 변경했습니다")
+
+        ttk.Button(body, text="변경", command=submit).grid(row=4, column=0, columnspan=2, pady=(10, 0))
+        entries[0].focus_set()
+        dialog.grab_set()
+
+
+def run(vault_dir: Path, settings_path: Path) -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+    root = tk.Tk()
+    App(root, vault_dir, settings_path)
+    root.mainloop()
