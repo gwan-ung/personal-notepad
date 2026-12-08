@@ -14,6 +14,8 @@ from pathlib import Path
 from securepad import crypto
 
 MIN_PASSWORD_LENGTH = 10
+# n*r*p 상한: 기본값(2^17*8*1)의 4배. 변조된 헤더로 메모리·시간을 과도하게 쓰지 못하게 한다.
+MAX_KDF_COST = 2**22
 HEADER_NAME = "vault.json"
 NOTE_SUFFIX = ".snote"
 NOTE_MAGIC = b"SNOTE\x01"
@@ -159,6 +161,10 @@ def _read_header(root: Path) -> tuple[crypto.KdfParams, bytes]:
             raise ValueError("kdf params must be int")
         if not (2**14 <= n <= 2**20 and n & (n - 1) == 0 and 1 <= r <= 32 and 1 <= p <= 4):
             raise ValueError("kdf params out of range")
+        if n * r * p > MAX_KDF_COST:
+            raise ValueError("kdf cost too high")
+        if not isinstance(kdf["salt"], str) or not isinstance(header["verifier"], str):
+            raise TypeError("salt/verifier must be base64 text")
         params = crypto.KdfParams(salt=_b64d(kdf["salt"]), n=n, r=r, p=p)
         if len(params.salt) < crypto.SALT_BYTES:
             raise ValueError("salt too short")
@@ -217,7 +223,10 @@ class Vault:
             raise VaultNotFound()  # 헤더가 없으면 어떤 파일도 건드리지 않는다
         _recover_rekey(root)
         params, verifier = _read_header(root)
-        key = crypto.derive_key(password, params)
+        try:
+            key = crypto.derive_key(password, params)
+        except (ValueError, MemoryError) as exc:
+            raise VaultError("볼트 헤더 파일이 손상되었습니다") from exc
         try:
             plaintext = crypto.decrypt(key, verifier, _VERIFIER_AAD)
         except crypto.DecryptionError as exc:

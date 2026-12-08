@@ -352,6 +352,109 @@ def test_rekey_incomplete_forces_lock(root: tk.Tk, tmp_path: Path, monkeypatch: 
     assert [e.title for e in app.entries] == ["t"]
 
 
+def test_auto_lock_keeps_renamed_empty_note(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+    asker.answers["askstring"] = "운영DB 접속정보"
+    app.rename_current()
+    app.lock(auto=True)
+    titles = [e.title for e in Vault.unlock(tmp_path / "vault", PW).list_notes()]
+    assert titles == ["운영DB 접속정보"]
+
+
+def test_auto_lock_is_fail_closed_on_io_error(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "t", "secret-aaa")], idle_check_ms=50)
+    app.open_note(app.entries[0].id)
+    tab = app.current_tab()[1]
+    tab.text.insert("end", " edited")
+
+    def broken(_self: Vault) -> list:
+        raise PermissionError("antivirus")
+
+    monkeypatch.setattr(Vault, "list_notes", broken)
+    now = [1000.0]
+    app.idle._clock = lambda: now[0]
+    app.idle.touch()
+    now[0] += 601
+    pump(root, 0.3)
+    assert app.screen == "unlock"
+    assert "secret-aaa" not in widget_text(root)
+    monkeypatch.undo()
+    assert Vault.unlock(tmp_path / "vault", PW).load_note(tab.note.id).body == "secret-aaa edited"
+
+
+def test_unlock_with_io_error_still_arms_auto_lock(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    Vault.create(tmp_path / "vault", PW, PW).save_note(Note(None, "t", "b"))
+    app = make_app(root, tmp_path, Asker(), idle_check_ms=50)
+
+    def broken(_self: Vault) -> list:
+        raise PermissionError("antivirus")
+
+    monkeypatch.setattr(Vault, "list_notes", broken)
+    app.form_entries[0].insert(0, PW)
+    app.form_submit()
+    assert app.screen == "editor"
+    assert "읽지 못했습니다" in app.status.cget("text")
+    now = [1000.0]
+    app.idle._clock = lambda: now[0]
+    app.idle.touch()
+    now[0] += 601
+    pump(root, 0.3)
+    assert app.screen == "unlock"
+
+
+def test_rekey_incomplete_keeps_unsaved_edits(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from securepad import vault as v
+
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "t", "original")])
+    app.open_note(app.entries[0].id)
+    tab = app.current_tab()[1]
+    tab.text.insert("end", " UNSAVED-EDIT")
+    pump(root)
+    monkeypatch.setattr(v.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(v, "_finish_rekey", lambda _r: (_ for _ in ()).throw(PermissionError("busy")))
+    app.open_change_password()
+    pump(root)
+    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+    body = dialog.winfo_children()[0]
+    for entry, value in zip(
+        [w for w in body.winfo_children() if w.winfo_class() == "TEntry"],
+        [PW, "new-password-123", "new-password-123"],
+    ):
+        entry.insert(0, value)
+    next(w for w in body.winfo_children() if w.winfo_class() == "TButton").invoke()
+    pump(root)
+    monkeypatch.undo()
+    assert app.screen == "unlock"
+    reopened = Vault.unlock(tmp_path / "vault", "new-password-123")
+    assert reopened.load_note(tab.note.id).body == "original UNSAVED-EDIT"
+
+
+def test_real_rename_dialog_closed_by_auto_lock(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "운영DB-제목", "b")])
+    app.open_note(app.entries[0].id)
+    app._ask = None  # 실제 대화상자 사용
+    root.after(200, lambda: app.lock(auto=True))
+    app.rename_current()  # 대화상자가 잠금으로 닫히면 돌아온다
+    pump(root)
+    assert app.screen == "unlock"
+    assert [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)] == []
+    assert "운영DB-제목" not in widget_text(root)
+
+
+def test_real_confirm_dialog_closed_by_auto_lock(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "운영DB-제목", "b")])
+    app.open_note(app.entries[0].id)
+    app._ask = None
+    root.after(200, lambda: app.lock(auto=True))
+    app.delete_current()
+    pump(root)
+    assert app.screen == "unlock"
+    assert [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)] == []
+    assert len(Vault.unlock(tmp_path / "vault", PW).list_notes()) == 1
+
+
 def test_auto_lock_discards_empty_new_note(root: tk.Tk, tmp_path: Path) -> None:
     app = unlocked_app(root, tmp_path, Asker())
     app.new_note()

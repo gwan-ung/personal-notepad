@@ -11,6 +11,11 @@ class AlreadyRunning(Exception):
         super().__init__("이 볼트는 이미 다른 창에서 열려 있습니다")
 
 
+class LockUnavailable(AlreadyRunning):
+    def __init__(self) -> None:
+        Exception.__init__(self, "볼트 폴더 옆에 잠금 파일을 만들 수 없습니다. 폴더 쓰기 권한을 확인하세요")
+
+
 class InstanceLock:
     """볼트 폴더 옆의 `<폴더명>.lock` 파일을 OS 수준으로 잠근다. 프로세스가 죽으면 자동 해제된다."""
 
@@ -19,8 +24,11 @@ class InstanceLock:
         self._handle: IO[bytes] | None = None
 
     def acquire(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(self.path, "a+b")  # noqa: SIM115 - 프로세스가 살아 있는 동안 열어 둔다
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self.path, "a+b")  # noqa: SIM115 - 프로세스가 살아 있는 동안 열어 둔다
+        except OSError as exc:
+            raise LockUnavailable() from exc
         try:
             if sys.platform == "win32":
                 import msvcrt

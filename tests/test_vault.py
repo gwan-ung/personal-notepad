@@ -244,6 +244,17 @@ def test_tc08c_missing_header_leaves_rekey_untouched(opened: Vault, vault_dir: P
     assert (staging / v.REKEY_COMMIT).exists()
 
 
+def test_header_verifier_type_validated(opened: Vault, vault_dir: Path) -> None:
+    import json
+
+    header_path = vault_dir / "vault.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["verifier"] = 123
+    header_path.write_text(json.dumps(header), encoding="utf-8")
+    with pytest.raises(v.VaultError, match="헤더"):
+        Vault.unlock(vault_dir, PW)
+
+
 @pytest.mark.parametrize(
     "kdf_patch",
     [
@@ -257,6 +268,9 @@ def test_tc08c_missing_header_leaves_rekey_untouched(opened: Vault, vault_dir: P
         {"p": 2**20},
         {"p": 0},
         {"salt": "AAAA"},
+        {"salt": 123},
+        {"n": 2**20, "r": 32},
+        {"n": 2**20, "r": 8, "p": 4},
     ],
 )
 def test_header_kdf_params_validated(opened: Vault, vault_dir: Path, kdf_patch: dict) -> None:

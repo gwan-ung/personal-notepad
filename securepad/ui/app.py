@@ -1,12 +1,13 @@
 """tkinter 편집기 화면: 볼트 생성 / 잠금 해제 / 탭 편집기."""
 from __future__ import annotations
 
+import re
 import sys
 import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from tkinter import messagebox, simpledialog, ttk
+from tkinter import messagebox, ttk
 
 from securepad import settings as settings_mod
 from securepad.clipboard import ClipboardBackend, ClipboardGuard, default_backend
@@ -27,6 +28,11 @@ from securepad.vault import (
 APP_TITLE = "보안 노트패드"
 EMPTY_HINT = "노트가 없습니다. Ctrl+N으로 새 노트를 만드세요."
 IDLE_CHECK_MS = 5000
+DIALOG_BUTTONS: dict[str, tuple[tuple[str, object], ...]] = {
+    "askyesno": (("예", True), ("아니요", False)),
+    "askyesnocancel": (("예", True), ("아니요", False), ("취소", None)),
+    "showerror": (("확인", None),),
+}
 IO_ERROR = "파일을 읽거나 쓰지 못했습니다. 폴더 권한이나 다른 프로그램(백신 등)이 파일을 쓰고 있는지 확인하세요"
 
 
@@ -98,21 +104,43 @@ class App:
     def _reset_content(self) -> ttk.Frame:
         if self._content is not None:
             self._content.destroy()
-        self.root.config(menu=tk.Menu(self.root))
+        self._set_menu(tk.Menu(self.root))
         self._content = ttk.Frame(self.root, padding=0)
         self._content.pack(fill="both", expand=True)
         return self._content
 
+    def _modal(self, title: str, build: Callable[[ttk.Frame, Callable[[object], None]], None]) -> object:
+        """잠금 시 함께 닫히는 자체 대화상자. 닫히면(잠금 포함) None을 돌려준다."""
+        dialog = self._new_dialog(title)
+        result: list[object] = [None]
+
+        def finish(value: object) -> None:
+            result[0] = value
+            dialog.destroy()
+
+        body = ttk.Frame(dialog, padding=16)
+        body.pack()
+        build(body, finish)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
+        dialog.grab_set()
+        self.root.wait_window(dialog)
+        return result[0]
+
     def _confirm(self, kind: str, title: str, message: str) -> object:
         if self._ask is not None:
             return self._ask(kind, title, message)
-        return getattr(messagebox, kind)(title, message, parent=self.root)
+
+        def build(body: ttk.Frame, finish: Callable[[object], None]) -> None:
+            ttk.Label(body, text=message, wraplength=360, justify="left").pack(pady=(0, 12))
+            row = ttk.Frame(body)
+            row.pack()
+            for label, value in DIALOG_BUTTONS[kind]:
+                ttk.Button(row, text=label, command=lambda v=value: finish(v)).pack(side="left", padx=4)
+
+        return self._modal(title, build)
 
     def _error(self, message: str) -> None:
-        if self._ask is not None:
-            self._ask("showerror", APP_TITLE, message)
-        else:
-            messagebox.showerror(APP_TITLE, message, parent=self.root)
+        self._confirm("showerror", APP_TITLE, message)
 
     def _password_form(self, heading: str, labels: list[str], button: str, on_submit: Callable[..., None]) -> None:
         frame = self._reset_content()
@@ -134,6 +162,8 @@ class App:
             try:
                 on_submit(*[e.get() for e in entries])
             except (VaultError, OSError) as exc:
+                if not self.form_error.winfo_exists():
+                    raise
                 self.form_error.config(text=str(exc) if isinstance(exc, VaultError) else IO_ERROR)
                 for e in entries:
                     e.delete(0, "end")
@@ -233,10 +263,10 @@ class App:
             frame.bind_all(seq, lambda _e, fn=fn: (fn(), "break")[1])
         frame.bind("<Destroy>", lambda _e: [self.root.unbind_all(s) for s in keys], add="+")
 
-        self.refresh_list()
         self.idle.timeout_seconds = self.settings.lock_minutes * 60
         self.idle.touch()
-        self._schedule_idle_check()
+        self._schedule_idle_check()  # 목록 읽기가 실패해도 자동 잠금은 먼저 켜 둔다
+        self.refresh_list()
 
     def _build_menu(self) -> None:
         menu = tk.Menu(self.root)
@@ -258,15 +288,27 @@ class App:
         settings_menu.add_command(label="설정…", command=self.open_settings)
         settings_menu.add_command(label="마스터 비밀번호 변경…", command=self.open_change_password)
         menu.add_cascade(label="설정", menu=settings_menu)
+        self._set_menu(menu)
+
+    def _set_menu(self, menu: tk.Menu) -> None:
+        old = getattr(self, "_menu", None)
         self.root.config(menu=menu)
+        self._menu = menu
+        if old is not None:
+            old.destroy()
 
     def _set_status(self, message: str) -> None:
         if self.screen == "editor":
             self.status.config(text=message)
 
     def refresh_list(self) -> None:
-        assert self.vault is not None
-        self.entries = self.vault.list_notes()
+        if self.vault is None or self.vault.is_locked:
+            return
+        try:
+            self.entries = self.vault.list_notes()
+        except OSError:
+            self._set_status(f"노트 목록을 읽지 못했습니다. {IO_ERROR}")
+            return
         self.note_list.delete(0, "end")
         for entry in self.entries:
             self.note_list.insert("end", entry.title or "(제목 없음)")
@@ -354,6 +396,9 @@ class App:
         except VaultError as exc:
             self._error(str(exc))
             return
+        except OSError:
+            self._error(IO_ERROR)
+            return
         self.open_tab(note)
 
     def new_note(self) -> None:
@@ -383,12 +428,20 @@ class App:
         self.refresh_list()
         self._set_status("암호화해 저장했습니다")
 
+    @staticmethod
+    def _is_untouched_new(tab: Tab) -> bool:
+        return (
+            tab.note.id is None
+            and not tab.text.get("1.0", "end-1c")
+            and re.fullmatch(r"새 노트 \d+", tab.note.title) is not None
+        )
+
     def save_all(self) -> list[str]:
         """저장에 실패한 노트 제목 목록을 돌려준다."""
         failed = []
         for name, tab in list(self.tabs.items()):
-            if tab.note.id is None and not tab.text.get("1.0", "end-1c"):
-                continue  # 한 번도 저장하지 않은 빈 새 노트는 버린다
+            if self._is_untouched_new(tab):
+                continue  # 제목도 본문도 손대지 않은 새 노트는 버린다
             if tab.dirty:
                 try:
                     self._save_tab(name)
@@ -440,7 +493,19 @@ class App:
         if self._ask is not None:
             new_title = self._ask("askstring", "제목 변경", tab.note.title)
         else:
-            new_title = simpledialog.askstring("제목 변경", "새 제목", initialvalue=tab.note.title, parent=self.root)
+
+            def build(body: ttk.Frame, finish: Callable[[object], None]) -> None:
+                ttk.Label(body, text="새 제목").pack(anchor="w")
+                entry = ttk.Entry(body, width=36)
+                entry.insert(0, tab.note.title)
+                entry.select_range(0, "end")
+                entry.pack(pady=(4, 10))
+                entry.focus_set()
+                entry.bind("<Return>", lambda _e: finish(entry.get()))
+                entry.bind("<Escape>", lambda _e: finish(None))
+                ttk.Button(body, text="확인", command=lambda: finish(entry.get())).pack()
+
+            new_title = self._modal("제목 변경", build)
         if name not in self.tabs:
             return  # 대화상자가 떠 있는 동안 잠김
         if new_title is None or not str(new_title).strip() or new_title == tab.note.title:
@@ -454,7 +519,7 @@ class App:
         if current is None:
             return
         name, tab = current
-        if not self._confirm("askyesno", APP_TITLE, f"'{tab.note.title}' 노트를 삭제할까요? 되돌릴 수 없습니다."):
+        if not self._confirm("askyesno", APP_TITLE, "현재 노트를 삭제할까요? 되돌릴 수 없습니다."):
             return
         if self.vault is None or name not in self.tabs:
             return  # 대화상자가 떠 있는 동안 잠김
@@ -463,6 +528,9 @@ class App:
                 self.vault.delete_note(tab.note.id)
             except VaultError as exc:
                 self._error(str(exc))
+                return
+            except OSError:
+                self._error(IO_ERROR)
                 return
         self.notebook.forget(name)
         self.root.nametowidget(name).destroy()
@@ -556,10 +624,12 @@ class App:
         self._idle_job = None
         if self.screen != "editor":
             return
-        if self.idle.expired():
-            self.lock(auto=True)
-        else:
-            self._schedule_idle_check()
+        try:
+            if self.idle.expired():
+                self.lock(auto=True)
+        finally:
+            if self.screen == "editor":  # 잠금이 어떤 이유로든 안 됐으면 계속 감시한다
+                self._schedule_idle_check()
 
     def lock(self, auto: bool = False) -> None:
         if self.screen != "editor" or self.vault is None:
@@ -570,16 +640,22 @@ class App:
             return
         if failed:
             self.pending_warning = f"자동 잠금 전에 저장하지 못한 노트가 있어 변경 내용이 사라졌습니다: {', '.join(failed)}"
-        self._close_dialogs()
+        self._lock_now()
+
+    def _lock_now(self) -> None:
+        """어떤 오류가 나도 볼트를 잠그고 잠금 화면으로 간다 (fail-closed)."""
         try:
+            self._close_dialogs()
             self.clipboard.clear_now()
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, tk.TclError):
             pass
-        self.vault.lock()
-        self.vault = None
-        self.tabs.clear()  # 평문 노트를 메모리에 남기지 않도록 참조를 끊는다
-        self.entries = []
-        self.show_unlock()
+        finally:
+            if self.vault is not None:
+                self.vault.lock()
+            self.vault = None
+            self.tabs.clear()  # 평문 노트를 메모리에 남기지 않도록 참조를 끊는다
+            self.entries = []
+            self.show_unlock()
 
     def _close_dialogs(self) -> None:
         for dialog in self._dialogs:
@@ -597,11 +673,7 @@ class App:
 
     def _force_lock(self, message: str) -> None:
         """볼트가 이미 잠긴 상태(비밀번호 변경 마무리 실패)에서 화면을 잠금으로 돌린다."""
-        self._close_dialogs()
-        self.vault = None
-        self.tabs.clear()
-        self.entries = []
-        self.show_unlock()
+        self._lock_now()
         self.form_error.config(text=message)
 
     def quit(self) -> None:
@@ -669,6 +741,10 @@ class App:
 
         def submit() -> None:
             if self.vault is None or not dialog.winfo_exists():
+                return
+            failed = self.save_all()  # 미저장 편집을 먼저 저장해야 새 키로 함께 옮겨진다
+            if failed:
+                error.config(text="저장하지 못한 노트가 있어 비밀번호를 변경하지 않았습니다")
                 return
             dialog.config(cursor="watch")
             dialog.update_idletasks()

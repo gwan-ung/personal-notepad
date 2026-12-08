@@ -157,9 +157,15 @@ class ClipboardGuard:
         generation = self._generation
         self._schedule(self.seconds * 1000, lambda: self._expire(generation))
 
-    def _expire(self, generation: int) -> None:
-        if generation == self._generation:
+    def _expire(self, generation: int, attempt: int = 0) -> None:
+        if generation != self._generation:
+            return
+        try:
             self.clear_now()
+        except OSError:
+            # 다른 프로그램이 클립보드를 잡고 있음: 1초 뒤 다시 시도 (최대 1분)
+            if attempt < 60:
+                self._schedule(1000, lambda: self._expire(generation, attempt + 1))
 
     def clear_now(self) -> None:
         """잠금·종료 시 호출. 우리가 넣은 내용이 그대로일 때만 지운다."""

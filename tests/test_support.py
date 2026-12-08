@@ -152,3 +152,25 @@ def test_instance_lock_blocks_second(tmp_path: Path) -> None:
     first.release()
     second.acquire()
     second.release()
+
+
+def test_guard_retries_when_clipboard_busy() -> None:
+    backend, sched = FakeBackend(), FakeScheduler()
+    busy = {"left": 2}
+    real_clear = backend.clear
+
+    def flaky_clear() -> None:
+        if busy["left"]:
+            busy["left"] -= 1
+            raise OSError("클립보드를 열 수 없습니다")
+        real_clear()
+
+    backend.clear = flaky_clear  # type: ignore[method-assign]
+    guard = ClipboardGuard(backend, sched, 30)
+    guard.copy("secret")
+    sched.run_all()  # 1차 실패 -> 재시도 예약
+    assert backend.content == "secret"
+    assert sched.jobs and sched.jobs[0][0] == 1000
+    sched.run_all()  # 2차 실패
+    sched.run_all()  # 3차 성공
+    assert backend.content is None
