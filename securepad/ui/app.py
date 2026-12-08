@@ -11,11 +11,23 @@ from tkinter import messagebox, simpledialog, ttk
 from securepad import settings as settings_mod
 from securepad.clipboard import ClipboardBackend, ClipboardGuard, default_backend
 from securepad.idle import IdleTimer
-from securepad.vault import Corrupted, Note, NoteEntry, Vault, VaultError, is_vault
+from securepad.instance_lock import AlreadyRunning, InstanceLock
+from securepad.ui import textsearch
+from securepad.vault import (
+    Corrupted,
+    Note,
+    NoteEntry,
+    RekeyIncomplete,
+    Vault,
+    VaultError,
+    has_orphan_notes,
+    is_vault,
+)
 
 APP_TITLE = "보안 노트패드"
 EMPTY_HINT = "노트가 없습니다. Ctrl+N으로 새 노트를 만드세요."
 IDLE_CHECK_MS = 5000
+IO_ERROR = "파일을 읽거나 쓰지 못했습니다. 폴더 권한이나 다른 프로그램(백신 등)이 파일을 쓰고 있는지 확인하세요"
 
 
 @dataclass
@@ -57,6 +69,8 @@ class App:
             self.settings.clipboard_seconds,
         )
         self._content: ttk.Frame | None = None
+        self._dialogs: list[tk.Toplevel] = []
+        self._surrogates = self._detect_surrogates()
 
         root.title(APP_TITLE)
         root.geometry("1000x640")
@@ -67,8 +81,18 @@ class App:
 
         if is_vault(vault_dir):
             self.show_unlock()
+        elif has_orphan_notes(vault_dir):
+            self.show_missing_header()
         else:
             self.show_setup()
+
+    def _detect_surrogates(self) -> bool:
+        """Tk가 BMP 밖 문자(이모지)를 2칸으로 세는지 확인한다 (Tcl 8.6은 2칸)."""
+        probe = tk.Text(self.root)
+        probe.insert("1.0", "\U0001F600")
+        wide = probe.index("1.end") == "1.2"
+        probe.destroy()
+        return wide
 
     # ---- 공통 ---------------------------------------------------------------
     def _reset_content(self) -> ttk.Frame:
@@ -109,8 +133,8 @@ class App:
             self.root.update_idletasks()
             try:
                 on_submit(*[e.get() for e in entries])
-            except VaultError as exc:
-                self.form_error.config(text=str(exc))
+            except (VaultError, OSError) as exc:
+                self.form_error.config(text=str(exc) if isinstance(exc, VaultError) else IO_ERROR)
                 for e in entries:
                     e.delete(0, "end")
                 entries[0].focus_set()
@@ -137,6 +161,17 @@ class App:
     def _create_vault(self, password: str, confirm: str) -> None:
         self.vault = Vault.create(self.vault_dir, password, confirm)
         self.show_editor()
+
+    def show_missing_header(self) -> None:
+        self.screen = "missing"
+        frame = self._reset_content()
+        ttk.Label(
+            frame,
+            text="볼트를 찾을 수 없습니다.\n\n이 폴더에 노트 파일은 있지만 vault.json이 없습니다.\n"
+            "백업에서 vault.json을 복원한 뒤 다시 실행하세요.\n(새 볼트를 만들면 기존 노트를 열 수 없게 되므로 만들지 않습니다.)",
+            justify="center",
+            padding=24,
+        ).place(relx=0.5, rely=0.42, anchor="center")
 
     def show_unlock(self) -> None:
         self.screen = "unlock"
@@ -177,6 +212,8 @@ class App:
         self.find_entry.pack(side="left", padx=4)
         self.find_entry.bind("<Return>", lambda _e: self.find_next())
         self.find_entry.bind("<Escape>", lambda _e: self.hide_find())
+        self.find_entry.bind("<<Copy>>", lambda _e: self._copy_entry(self.find_entry, cut=False))
+        self.find_entry.bind("<<Cut>>", lambda _e: self._copy_entry(self.find_entry, cut=True))
         ttk.Button(self.find_bar, text="다음", command=self.find_next).pack(side="left")
         ttk.Button(self.find_bar, text="닫기", command=self.hide_find).pack(side="left", padx=4)
         panes.add(right, weight=4)
@@ -337,8 +374,11 @@ class App:
             return
         try:
             self._save_tab(current[0])
-        except (OSError, VaultError) as exc:
+        except VaultError as exc:
             self._error(f"저장하지 못했습니다: {exc}")
+            return
+        except OSError:
+            self._error(f"저장하지 못했습니다. {IO_ERROR}")
             return
         self.refresh_list()
         self._set_status("암호화해 저장했습니다")
@@ -347,6 +387,8 @@ class App:
         """저장에 실패한 노트 제목 목록을 돌려준다."""
         failed = []
         for name, tab in list(self.tabs.items()):
+            if tab.note.id is None and not tab.text.get("1.0", "end-1c"):
+                continue  # 한 번도 저장하지 않은 빈 새 노트는 버린다
             if tab.dirty:
                 try:
                     self._save_tab(name)
@@ -373,8 +415,8 @@ class App:
                 if tab in dirty:
                     try:
                         self._save_tab(name)
-                    except (OSError, VaultError) as exc:
-                        self._error(f"저장하지 못했습니다: {exc}")
+                    except (OSError, VaultError):
+                        self._error(f"저장하지 못했습니다. {IO_ERROR}")
                         return False
         return True
 
@@ -383,8 +425,8 @@ class App:
         if current is None:
             return
         name, tab = current
-        if not self._confirm_discard([tab]):
-            return
+        if not self._confirm_discard([tab]) or name not in self.tabs:
+            return  # 취소했거나 대화상자가 떠 있는 동안 잠김
         self.notebook.forget(name)
         self.root.nametowidget(name).destroy()
         del self.tabs[name]
@@ -399,6 +441,8 @@ class App:
             new_title = self._ask("askstring", "제목 변경", tab.note.title)
         else:
             new_title = simpledialog.askstring("제목 변경", "새 제목", initialvalue=tab.note.title, parent=self.root)
+        if name not in self.tabs:
+            return  # 대화상자가 떠 있는 동안 잠김
         if new_title is None or not str(new_title).strip() or new_title == tab.note.title:
             return
         tab.note.title = str(new_title).strip()
@@ -412,7 +456,8 @@ class App:
         name, tab = current
         if not self._confirm("askyesno", APP_TITLE, f"'{tab.note.title}' 노트를 삭제할까요? 되돌릴 수 없습니다."):
             return
-        assert self.vault is not None
+        if self.vault is None or name not in self.tabs:
+            return  # 대화상자가 떠 있는 동안 잠김
         if tab.note.id is not None:
             try:
                 self.vault.delete_note(tab.note.id)
@@ -445,16 +490,20 @@ class App:
             return False
         text = current[1].text
         text.tag_remove("found", "1.0", "end")
-        start = text.index("insert")
-        pos = text.search(query, start, stopindex="end", nocase=True) or text.search(
-            query, "1.0", stopindex="end", nocase=True
-        )
-        if not pos:
+        lines = text.get("1.0", "end-1c").split("\n")
+        line_s, col_s = text.index("insert").split(".")
+        line_no = int(line_s) - 1
+        start = textsearch.py_index(lines[line_no], int(col_s), self._surrogates)
+        hit = textsearch.find(lines, line_no, start, query)
+        if hit is None:
             self._set_status(f"'{query}'을(를) 찾을 수 없습니다")
             return False
-        end = f"{pos}+{len(query)}c"
-        text.tag_add("found", pos, end)
-        text.mark_set("insert", end)
+        found_line, begin, end = hit
+        line = lines[found_line]
+        pos = f"{found_line + 1}.{textsearch.tk_col(line, begin, self._surrogates)}"
+        end_pos = f"{found_line + 1}.{textsearch.tk_col(line, end, self._surrogates)}"
+        text.tag_add("found", pos, end_pos)
+        text.mark_set("insert", end_pos)
         text.see(pos)
         self._set_status("")
         return True
@@ -469,13 +518,27 @@ class App:
             selected = text.get("sel.first", "sel.last")
         except tk.TclError:
             return "break"
-        try:
-            self.clipboard.copy(selected)
-        except OSError as exc:
-            self._error(str(exc))
+        if not self._guarded_copy(selected):
             return "break"
         if cut:
             text.delete("sel.first", "sel.last")
+        self._set_status(f"복사했습니다. {self.clipboard.seconds}초 뒤 클립보드에서 지워집니다")
+        return "break"
+
+    def _guarded_copy(self, selected: str) -> bool:
+        try:
+            self.clipboard.copy(selected)
+        except (OSError, UnicodeError):
+            self._error("클립보드에 복사하지 못했습니다")
+            return False
+        return True
+
+    def _copy_entry(self, entry: ttk.Entry, cut: bool) -> str:
+        if not entry.selection_present():
+            return "break"
+        selected = entry.selection_get()
+        if self._guarded_copy(selected) and cut:
+            entry.delete("sel.first", "sel.last")
         self._set_status(f"복사했습니다. {self.clipboard.seconds}초 뒤 클립보드에서 지워집니다")
         return "break"
 
@@ -507,12 +570,39 @@ class App:
             return
         if failed:
             self.pending_warning = f"자동 잠금 전에 저장하지 못한 노트가 있어 변경 내용이 사라졌습니다: {', '.join(failed)}"
-        self.clipboard.clear_now()
+        self._close_dialogs()
+        try:
+            self.clipboard.clear_now()
+        except (OSError, UnicodeError):
+            pass
         self.vault.lock()
         self.vault = None
         self.tabs.clear()  # 평문 노트를 메모리에 남기지 않도록 참조를 끊는다
         self.entries = []
         self.show_unlock()
+
+    def _close_dialogs(self) -> None:
+        for dialog in self._dialogs:
+            if dialog.winfo_exists():
+                dialog.destroy()
+        self._dialogs.clear()
+
+    def _new_dialog(self, title: str) -> tk.Toplevel:
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        self._dialogs.append(dialog)
+        return dialog
+
+    def _force_lock(self, message: str) -> None:
+        """볼트가 이미 잠긴 상태(비밀번호 변경 마무리 실패)에서 화면을 잠금으로 돌린다."""
+        self._close_dialogs()
+        self.vault = None
+        self.tabs.clear()
+        self.entries = []
+        self.show_unlock()
+        self.form_error.config(text=message)
 
     def quit(self) -> None:
         if self.screen == "editor" and not self._confirm_discard(list(self.tabs.values())):
@@ -535,10 +625,7 @@ class App:
         self.clipboard.seconds = new.clipboard_seconds
 
     def open_settings(self) -> None:
-        dialog = tk.Toplevel(self.root)
-        dialog.title("설정")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
+        dialog = self._new_dialog("설정")
         body = ttk.Frame(dialog, padding=16)
         body.pack()
         lock_var = tk.StringVar(value=str(self.settings.lock_minutes))
@@ -559,8 +646,8 @@ class App:
                 message = str(exc)
                 error.config(text=message if "사이" in message else "숫자를 입력하세요")
                 return
-            except OSError as exc:
-                error.config(text=f"설정을 저장하지 못했습니다: {exc}")
+            except OSError:
+                error.config(text="설정을 저장하지 못했습니다")
                 return
             dialog.destroy()
 
@@ -568,10 +655,7 @@ class App:
         dialog.grab_set()
 
     def open_change_password(self) -> None:
-        dialog = tk.Toplevel(self.root)
-        dialog.title("마스터 비밀번호 변경")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
+        dialog = self._new_dialog("마스터 비밀번호 변경")
         body = ttk.Frame(dialog, padding=16)
         body.pack()
         entries = []
@@ -584,13 +668,18 @@ class App:
         error.grid(row=3, column=0, columnspan=2)
 
         def submit() -> None:
-            assert self.vault is not None
+            if self.vault is None or not dialog.winfo_exists():
+                return
             dialog.config(cursor="watch")
             dialog.update_idletasks()
             try:
                 self.vault.change_password(*[e.get() for e in entries])
+            except RekeyIncomplete as exc:
+                self._force_lock(str(exc))
+                return
             except (VaultError, OSError) as exc:
-                error.config(text=str(exc))
+                if dialog.winfo_exists():
+                    error.config(text=str(exc) if isinstance(exc, VaultError) else IO_ERROR)
                 return
             finally:
                 if dialog.winfo_exists():
@@ -612,5 +701,16 @@ def run(vault_dir: Path, settings_path: Path) -> None:
         except (AttributeError, OSError):
             pass
     root = tk.Tk()
-    App(root, vault_dir, settings_path)
-    root.mainloop()
+    instance = InstanceLock(vault_dir)
+    try:
+        instance.acquire()
+    except AlreadyRunning as exc:
+        root.withdraw()
+        messagebox.showerror(APP_TITLE, str(exc))
+        root.destroy()
+        return
+    try:
+        App(root, vault_dir, settings_path)
+        root.mainloop()
+    finally:
+        instance.release()

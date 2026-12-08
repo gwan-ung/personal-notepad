@@ -178,19 +178,98 @@ def test_tc11c_interrupted_before_commit_keeps_old(opened: Vault, vault_dir: Pat
     assert not (vault_dir / v.REKEY_DIR).exists()
 
 
-def test_tc11d_interrupted_after_commit_finishes_on_unlock(opened: Vault, vault_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tc11d_interrupted_after_commit_locks_and_finishes_on_unlock(
+    opened: Vault, vault_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     note = opened.save_note(Note(None, "t", "move me"))
+    monkeypatch.setattr(v.time, "sleep", lambda _s: None)
 
     def crash(_root: Path) -> None:
-        raise OSError("power loss")
+        raise PermissionError("file in use")
 
     monkeypatch.setattr(v, "_finish_rekey", crash)
-    with pytest.raises(OSError):
+    with pytest.raises(v.RekeyIncomplete):
         opened.change_password(PW, NEW_PW, NEW_PW)
     monkeypatch.undo()
 
+    assert opened.is_locked  # 옛 키로 저장해 데이터가 섞이는 일이 없어야 함
+    with pytest.raises(v.VaultLocked):
+        opened.save_note(Note(None, "x", "y"))
+    with pytest.raises(v.WrongPassword):
+        Vault.unlock(vault_dir, PW)
     assert Vault.unlock(vault_dir, NEW_PW).load_note(note.id).body == "move me"
     assert not (vault_dir / v.REKEY_DIR).exists()
+
+
+def test_tc11e_partial_move_then_retry_succeeds(opened: Vault, vault_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    notes = [opened.save_note(Note(None, f"n{i}", f"b{i}")) for i in range(3)]
+    monkeypatch.setattr(v.time, "sleep", lambda _s: None)
+    real_replace = v.os.replace
+    calls = {"n": 0}
+
+    def flaky(src: object, dst: object) -> None:
+        moving_out = v.REKEY_DIR in str(src) and v.REKEY_DIR not in str(dst)
+        if moving_out:
+            calls["n"] += 1
+        if moving_out and calls["n"] == 2:  # 두 번째 노트를 옮길 때 한 번 실패
+            raise PermissionError("antivirus has the file open")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(v.os, "replace", flaky)
+    opened.change_password(PW, NEW_PW, NEW_PW)
+    monkeypatch.undo()
+    assert not opened.is_locked
+    edited = opened.save_note(Note(notes[0].id, "n0", "EDITED"))
+    reopened = Vault.unlock(vault_dir, NEW_PW)
+    assert reopened.load_note(edited.id).body == "EDITED"
+    assert [reopened.load_note(n.id).body for n in notes[1:]] == ["b1", "b2"]
+
+
+def test_tc08b_create_refused_when_orphan_notes(opened: Vault, vault_dir: Path) -> None:
+    opened.save_note(Note(None, "t", "b"))
+    (vault_dir / "vault.json").unlink()
+    assert v.has_orphan_notes(vault_dir)
+    with pytest.raises(v.OrphanNotes):
+        Vault.create(vault_dir, PW, PW)
+    assert not (vault_dir / "vault.json").exists()
+
+
+def test_tc08c_missing_header_leaves_rekey_untouched(opened: Vault, vault_dir: Path) -> None:
+    staging = vault_dir / v.REKEY_DIR
+    staging.mkdir()
+    (staging / v.REKEY_COMMIT).write_bytes(b"ok")
+    (vault_dir / "vault.json").unlink()
+    with pytest.raises(v.VaultNotFound):
+        Vault.unlock(vault_dir, PW)
+    assert (staging / v.REKEY_COMMIT).exists()
+
+
+@pytest.mark.parametrize(
+    "kdf_patch",
+    [
+        {"n": 100000},
+        {"n": 0},
+        {"n": -1},
+        {"n": True},
+        {"n": 131072.9},
+        {"n": 2**30},
+        {"r": 2**20},
+        {"p": 2**20},
+        {"p": 0},
+        {"salt": "AAAA"},
+    ],
+)
+def test_header_kdf_params_validated(opened: Vault, vault_dir: Path, kdf_patch: dict) -> None:
+    import json
+
+    header_path = vault_dir / "vault.json"
+    header = json.loads(header_path.read_text(encoding="utf-8"))
+    header["kdf"].update(kdf_patch)
+    header_path.write_text(json.dumps(header), encoding="utf-8")
+    start = time.perf_counter()
+    with pytest.raises(v.VaultError, match="헤더"):
+        Vault.unlock(vault_dir, PW)
+    assert time.perf_counter() - start < 1.0
 
 
 @pytest.mark.parametrize(

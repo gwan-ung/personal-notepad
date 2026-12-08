@@ -45,7 +45,7 @@ class WindowsClipboard:
     CF_UNICODETEXT = 13
     GMEM_MOVEABLE = 0x0002
 
-    def __init__(self) -> None:
+    def __init__(self, hwnd: int | None = None) -> None:
         import ctypes
         from ctypes import wintypes
 
@@ -70,6 +70,7 @@ class WindowsClipboard:
         k.GlobalFree.argtypes = [wintypes.HGLOBAL]
         k.GlobalFree.restype = wintypes.HGLOBAL
         self._u, self._k = u, k
+        self._hwnd = hwnd
         self._fmt_exclude = u.RegisterClipboardFormatW("ExcludeClipboardContentFromMonitorProcessing")
         self._fmt_history = u.RegisterClipboardFormatW("CanIncludeInClipboardHistory")
         self._fmt_cloud = u.RegisterClipboardFormatW("CanUploadToCloudClipboard")
@@ -78,31 +79,41 @@ class WindowsClipboard:
         import time
 
         for _ in range(10):
-            if self._u.OpenClipboard(None):
+            if self._u.OpenClipboard(self._hwnd):
                 return
             time.sleep(0.02)
         raise OSError("클립보드를 열 수 없습니다")
 
-    def _put(self, fmt: int, data: bytes) -> None:
+    def _alloc(self, data: bytes) -> int:
         handle = self._k.GlobalAlloc(self.GMEM_MOVEABLE, max(len(data), 1))
         if not handle:
             raise OSError("메모리 할당 실패")
         pointer = self._k.GlobalLock(handle)
+        if not pointer:
+            self._k.GlobalFree(handle)
+            raise OSError("메모리 잠금 실패")
         self._ctypes.memmove(pointer, data, len(data))
         self._k.GlobalUnlock(handle)
-        if not self._u.SetClipboardData(fmt, handle):
-            self._k.GlobalFree(handle)
-            raise OSError("클립보드 쓰기 실패")
+        return handle
 
     def set_text(self, text: str) -> Any:
+        zero_dword = (0).to_bytes(4, "little")
+        payloads = [
+            # 기록·동기화 제외 표시를 먼저 넣어, 텍스트가 들어가는 순간부터 표시가 붙어 있게 한다
+            (self._fmt_exclude, zero_dword),
+            (self._fmt_history, zero_dword),
+            (self._fmt_cloud, zero_dword),
+            (self.CF_UNICODETEXT, (text + "\0").encode("utf-16-le", errors="surrogatepass")),
+        ]
         self._open()
         try:
             self._u.EmptyClipboard()
-            self._put(self.CF_UNICODETEXT, (text + "\0").encode("utf-16-le"))
-            zero_dword = (0).to_bytes(4, "little")
-            self._put(self._fmt_exclude, zero_dword)
-            self._put(self._fmt_history, zero_dword)
-            self._put(self._fmt_cloud, zero_dword)
+            for fmt, data in payloads:
+                handle = self._alloc(data)
+                if not self._u.SetClipboardData(fmt, handle):
+                    self._k.GlobalFree(handle)
+                    self._u.EmptyClipboard()  # 일부만 들어간 상태를 남기지 않는다
+                    raise OSError("클립보드 쓰기 실패")
         finally:
             self._u.CloseClipboard()
         return self._u.GetClipboardSequenceNumber()
@@ -120,7 +131,8 @@ class WindowsClipboard:
 
 def default_backend(widget: Any) -> ClipboardBackend:
     if sys.platform == "win32":
-        return WindowsClipboard()
+        widget.update_idletasks()
+        return WindowsClipboard(hwnd=int(widget.wm_frame(), 16))
     return TkClipboard(widget)
 
 

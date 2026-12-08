@@ -115,3 +115,40 @@ def test_settings_invalid_falls_back(tmp_path: Path) -> None:
 def test_settings_out_of_range_rejected(tmp_path: Path, lock: int, clip: int) -> None:
     with pytest.raises(ValueError, match="사이"):
         s.save(tmp_path / "settings.json", s.Settings(lock, clip))
+
+
+# ---- 찾기 (이모지 포함 본문) ------------------------------------------------
+from securepad.instance_lock import AlreadyRunning, InstanceLock
+from securepad.ui import textsearch
+
+
+@pytest.mark.parametrize("surrogates", [True, False])
+def test_col_conversion_round_trip(surrogates: bool) -> None:
+    line = "a😀b한c🔐"
+    for i in range(len(line) + 1):
+        assert textsearch.py_index(line, textsearch.tk_col(line, i, surrogates), surrogates) == i
+    assert textsearch.tk_col(line, 2, True) == 3
+    assert textsearch.tk_col(line, 2, False) == 2
+
+
+def test_find_case_insensitive_and_wraps() -> None:
+    lines = ["host=A😀", "USER=admin", "user=root"]
+    assert textsearch.find(lines, 0, 0, "user") == (1, 0, 4)
+    assert textsearch.find(lines, 1, 1, "user") == (2, 0, 4)
+    assert textsearch.find(lines, 2, 1, "user") == (1, 0, 4)  # 처음부터 다시
+    assert textsearch.find(lines, 0, 0, "😀") == (0, 6, 7)
+    assert textsearch.find(lines, 0, 0, "zzz") is None
+    assert textsearch.find(lines, 0, 0, "") is None
+    assert textsearch.find(lines, 0, 0, "a.b") is None  # 정규식 문자로 해석하지 않음
+
+
+# ---- 단일 인스턴스 -------------------------------------------------------------
+def test_instance_lock_blocks_second(tmp_path: Path) -> None:
+    first = InstanceLock(tmp_path / "vault")
+    first.acquire()
+    second = InstanceLock(tmp_path / "vault")
+    with pytest.raises(AlreadyRunning):
+        second.acquire()
+    first.release()
+    second.acquire()
+    second.release()

@@ -59,6 +59,18 @@ class Corrupted(VaultError):
         super().__init__("노트 파일이 손상되었습니다")
 
 
+class OrphanNotes(VaultError):
+    def __init__(self) -> None:
+        super().__init__("vault.json 없이 노트 파일만 있습니다. 백업에서 vault.json을 복원하세요")
+
+
+class RekeyIncomplete(VaultError):
+    """비밀번호는 바뀌었지만 파일 교체를 끝내지 못함. 볼트는 잠기고 다음 잠금 해제에서 마무리된다."""
+
+    def __init__(self) -> None:
+        super().__init__("비밀번호는 변경되었지만 파일 정리를 끝내지 못했습니다. 새 비밀번호로 다시 여세요")
+
+
 class VaultLocked(VaultError):
     def __init__(self) -> None:
         super().__init__("볼트가 잠겨 있습니다")
@@ -142,9 +154,14 @@ def _read_header(root: Path) -> tuple[crypto.KdfParams, bytes]:
         kdf = header["kdf"]
         if kdf["name"] != "scrypt":
             raise ValueError("unsupported kdf")
-        params = crypto.KdfParams(
-            salt=_b64d(kdf["salt"]), n=int(kdf["n"]), r=int(kdf["r"]), p=int(kdf["p"])
-        )
+        n, r, p = kdf["n"], kdf["r"], kdf["p"]
+        if not all(type(x) is int for x in (n, r, p)):
+            raise ValueError("kdf params must be int")
+        if not (2**14 <= n <= 2**20 and n & (n - 1) == 0 and 1 <= r <= 32 and 1 <= p <= 4):
+            raise ValueError("kdf params out of range")
+        params = crypto.KdfParams(salt=_b64d(kdf["salt"]), n=n, r=r, p=p)
+        if len(params.salt) < crypto.SALT_BYTES:
+            raise ValueError("salt too short")
         verifier = _b64d(header["verifier"])
     except (ValueError, KeyError, TypeError) as exc:
         raise VaultError("볼트 헤더 파일이 손상되었습니다") from exc
@@ -163,6 +180,14 @@ def is_vault(path: str | os.PathLike[str]) -> bool:
     return (Path(path) / HEADER_NAME).is_file()
 
 
+def has_orphan_notes(path: str | os.PathLike[str]) -> bool:
+    """헤더 없이 노트 파일(또는 비밀번호 변경 잔여물)만 남아 있는지."""
+    root = Path(path)
+    if is_vault(root) or not root.is_dir():
+        return False
+    return any(root.glob(f"*{NOTE_SUFFIX}")) or (root / REKEY_DIR).exists()
+
+
 class Vault:
     """잠금 해제된 볼트. create() 또는 unlock()으로만 만든다."""
 
@@ -177,6 +202,8 @@ class Vault:
         _check_new_password(password, confirm)
         if is_vault(root):
             raise VaultExists()
+        if has_orphan_notes(root):
+            raise OrphanNotes()
         root.mkdir(parents=True, exist_ok=True)
         params = crypto.KdfParams.generate()
         key = crypto.derive_key(password, params)
@@ -186,6 +213,8 @@ class Vault:
     @classmethod
     def unlock(cls, path: str | os.PathLike[str], password: str) -> Vault:
         root = Path(path)
+        if not (root / HEADER_NAME).is_file():
+            raise VaultNotFound()  # 헤더가 없으면 어떤 파일도 건드리지 않는다
         _recover_rekey(root)
         params, verifier = _read_header(root)
         key = crypto.derive_key(password, params)
@@ -322,15 +351,27 @@ class Vault:
         except BaseException:
             shutil.rmtree(staging, ignore_errors=True)
             raise
-        _finish_rekey(self._root)
+        # COMMIT 이후에는 새 키가 정본이다. 교체가 실패하면 세션을 잠가
+        # 옛 키로 쓰거나 덮어쓰는 일이 없게 하고, 다음 unlock에서 마무리한다.
+        for attempt in range(3):
+            try:
+                _finish_rekey(self._root)
+                break
+            except OSError:
+                if attempt == 2:
+                    self._key = None
+                    raise RekeyIncomplete() from None
+                time.sleep(0.2)
         self._key = new_key
 
 
 def _finish_rekey(root: Path) -> None:
+    """COMMIT된 .rekey 내용을 옮긴다. 중간에 실패해도 다시 호출하면 이어서 끝낸다."""
     staging = root / REKEY_DIR
     for staged in staging.glob(f"*{NOTE_SUFFIX}"):
         os.replace(staged, root / staged.name)
-    os.replace(staging / HEADER_NAME, root / HEADER_NAME)
+    if (staging / HEADER_NAME).is_file():
+        os.replace(staging / HEADER_NAME, root / HEADER_NAME)
     shutil.rmtree(staging)
 
 
@@ -340,12 +381,6 @@ def _recover_rekey(root: Path) -> None:
     if not staging.is_dir():
         return
     if (staging / REKEY_COMMIT).is_file():
-        if (staging / HEADER_NAME).is_file():
-            _finish_rekey(root)
-        else:
-            # 헤더 교체까지 끝난 뒤 정리만 못 한 경우: 남은 노트만 옮긴다
-            for staged in staging.glob(f"*{NOTE_SUFFIX}"):
-                os.replace(staged, root / staged.name)
-            shutil.rmtree(staging)
+        _finish_rekey(root)
     else:
         shutil.rmtree(staging)

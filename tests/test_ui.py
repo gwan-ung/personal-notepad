@@ -53,6 +53,20 @@ def root():
         pass
 
 
+def widget_text(widget: tk.Misc) -> str:
+    """화면에 남아 있는 모든 Text/Entry/Label 내용을 모은다."""
+    parts = []
+    for child in widget.winfo_children():
+        if isinstance(child, tk.Text):
+            parts.append(child.get("1.0", "end"))
+        elif hasattr(child, "get") and child.winfo_class() in ("TEntry", "Entry"):
+            parts.append(child.get())
+        elif child.winfo_class() in ("TLabel", "Label"):
+            parts.append(str(child.cget("text")))
+        parts.append(widget_text(child))
+    return "\n".join(parts)
+
+
 def make_app(root: tk.Tk, tmp_path: Path, asker: Asker, **kwargs: object) -> App:
     app = App(root, tmp_path / "vault", tmp_path / "settings.json", TkClipboard(root), ask=asker, **kwargs)
     pump(root)
@@ -167,6 +181,7 @@ def test_tc13_auto_lock_saves_and_hides(root: tk.Tk, tmp_path: Path) -> None:
     pump(root, 0.3)
     assert app.screen == "unlock"
     assert app.tabs == {}
+    assert "unsaved secret" not in widget_text(root)
     notes = Vault.unlock(tmp_path / "vault", PW)
     bodies = [notes.load_note(e.id).body for e in notes.list_notes()]
     assert bodies == ["unsaved secret"]
@@ -243,3 +258,102 @@ def test_change_password_from_app(root: tk.Tk, tmp_path: Path) -> None:
     app.form_submit()
     assert app.screen == "editor"
     assert [e.title for e in app.entries] == ["t"]
+
+
+def test_find_in_emoji_note_does_not_crash(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "e", "a😀b\nPASS=x😀\npass=y")])
+    app.open_note(app.entries[0].id)
+    _name, tab = app.current_tab()
+    tab.text.mark_set("insert", "1.0")
+    app.show_find()
+    app.find_entry.insert(0, "pass")
+    assert app.find_next()
+    assert tab.text.get("found.first", "found.last") == "PASS"
+    assert app.find_next()
+    assert tab.text.get("found.first", "found.last") == "pass"
+    app.find_entry.delete(0, "end")
+    app.find_entry.insert(0, "B")
+    assert app.find_next()
+    assert tab.text.get("found.first", "found.last") == "b"
+    app.find_entry.delete(0, "end")
+    app.find_entry.insert(0, "zzz")
+    assert not app.find_next()
+
+
+def test_missing_header_screen_does_not_offer_create(root: tk.Tk, tmp_path: Path) -> None:
+    vault = Vault.create(tmp_path / "vault", PW, PW)
+    vault.save_note(Note(None, "t", "b"))
+    (tmp_path / "vault" / "vault.json").unlink()
+    app = make_app(root, tmp_path, Asker())
+    assert app.screen == "missing"
+    assert "볼트를 찾을 수 없습니다" in widget_text(root)
+    assert not (tmp_path / "vault" / "vault.json").exists()
+
+
+def test_find_entry_copy_is_guarded(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app.apply_settings(10, 5)
+    app.show_find()
+    app.find_entry.insert(0, "Secr3t")
+    app.find_entry.selection_range(0, "end")
+    app.find_entry.event_generate("<<Copy>>")
+    pump(root)
+    assert root.clipboard_get() == "Secr3t"
+    pump(root, 5.3)
+    with pytest.raises(tk.TclError):
+        root.clipboard_get()
+
+
+def test_lock_closes_open_dialogs(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app.open_settings()
+    app.open_change_password()
+    pump(root)
+    assert len([w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]) == 2
+    app.lock()
+    pump(root)
+    assert [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)] == []
+
+
+def test_lock_during_rename_dialog_is_safe(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+
+    def lock_while_asking(kind: str, _title: str, _message: str) -> object:
+        app.lock(auto=True)
+        return "new title"
+
+    app._ask = lock_while_asking
+    app.rename_current()  # 예외 없이 끝나야 함
+    assert app.screen == "unlock"
+
+
+def test_rekey_incomplete_forces_lock(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from securepad import vault as v
+
+    app = unlocked_app(root, tmp_path, Asker(), notes=[Note(None, "t", "body")])
+    monkeypatch.setattr(v.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(v, "_finish_rekey", lambda _r: (_ for _ in ()).throw(PermissionError("busy")))
+    app.open_change_password()
+    pump(root)
+    dialog = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel))
+    entries = [w for w in dialog.winfo_children()[0].winfo_children() if w.winfo_class() == "TEntry"]
+    for entry, value in zip(entries, [PW, "new-password-123", "new-password-123"]):
+        entry.insert(0, value)
+    next(w for w in dialog.winfo_children()[0].winfo_children() if w.winfo_class() == "TButton").invoke()
+    pump(root)
+    monkeypatch.undo()
+    assert app.screen == "unlock"
+    assert "새 비밀번호로 다시 여세요" in app.form_error.cget("text")
+    app.form_entries[0].insert(0, "new-password-123")
+    app.form_submit()
+    assert app.screen == "editor"
+    assert [e.title for e in app.entries] == ["t"]
+
+
+def test_auto_lock_discards_empty_new_note(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app.new_note()
+    app.lock(auto=True)
+    assert Vault.unlock(tmp_path / "vault", PW).list_notes() == []
