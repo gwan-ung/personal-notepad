@@ -15,9 +15,9 @@ tk = pytest.importorskip("tkinter")
 if sys.platform != "win32" and not os.environ.get("DISPLAY"):
     pytest.skip("화면(DISPLAY)이 없어 UI 테스트를 건너뜁니다", allow_module_level=True)
 
-from securepad.clipboard import TkClipboard  # noqa: E402
-from securepad.ui.app import EMPTY_HINT, App  # noqa: E402
-from securepad.vault import Note, Vault  # noqa: E402
+from securepad.clipboard import TkClipboard
+from securepad.ui.app import EMPTY_HINT, App
+from securepad.vault import Note, Vault
 
 PW = "correct-horse-1"
 
