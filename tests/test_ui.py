@@ -551,3 +551,157 @@ def test_shortcuts_blocked_while_modal_open(root: tk.Tk, tmp_path: Path) -> None
     root.after(300, during)
     app.rename_current()
     assert counts == [(1, 1, 1)]
+
+
+def test_delete_from_list_with_delete_key(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1"), Note(None, "b", "2")])
+    target = app.entries[0]
+    app.open_note(target.id)  # 열린 탭도 함께 닫혀야 함
+    app.note_list.selection_set(0)
+    # Windows는 같은 프로세스에서 두 번째로 만든 창에 키보드 포커스를 주지 않아 키 이벤트가 전달되지 않는다.
+    # 그래서 Delete 키 바인딩이 있는지 확인하고, 바인딩이 부르는 경로를 직접 실행한다.
+    assert app.note_list.bind("<Delete>")
+    app.delete_selected()
+    pump(root)
+    assert [e.title for e in app.entries] == [t for t in ("a", "b") if t != target.title]
+    assert app._tab_for_note(target.id) is None
+    assert not (tmp_path / "vault" / f"{target.id}.snote").exists()
+
+
+def test_delete_from_list_cancel_keeps_note(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = False
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    app.note_list.selection_set(0)
+    app.delete_selected()
+    assert len(app.entries) == 1
+
+
+def test_context_menu_offers_delete(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    pump(root)
+    popups = []
+    # Windows의 tk_popup은 메뉴가 닫힐 때까지 돌아오지 않으므로 띄우는 동작만 기록한다
+    monkeypatch.setattr(tk.Menu, "tk_popup", lambda self, x, y, entry="": popups.append((x, y)))
+    app.note_list.event_generate("<Button-3>", x=10, y=5, rootx=50, rooty=50)
+    assert popups == [(50, 50)]
+    labels = [app.list_menu.entrycget(i, "label") for i in range(app.list_menu.index("end") + 1)]
+    assert labels == ["열기", "삭제"]
+    app.list_menu.invoke(1)
+    pump(root)
+    assert app.entries == []
+
+
+def test_corrupted_note_can_be_deleted_from_list(root: tk.Tk, tmp_path: Path) -> None:
+    vault = Vault.create(tmp_path / "vault", PW, PW)
+    bad = vault.save_note(Note(None, "bad", "x"))
+    path = tmp_path / "vault" / f"{bad.id}.snote"
+    path.write_bytes(path.read_bytes()[:-1] + b"\x00")
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = make_app(root, tmp_path, asker)
+    app.form_entries[0].insert(0, PW)
+    app.form_submit()
+    assert app.entries[0].corrupted
+    app.note_list.selection_set(0)
+    app.delete_selected()
+    assert app.entries == []
+    assert not path.exists()
+
+
+def test_delete_unsaved_new_note_closes_tab(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+    app.delete_current()
+    assert app.tabs == {}
+
+
+def _click_tab_x(root: tk.Tk, app: App, index: int) -> bool:
+    """index번 탭의 x 요소 좌표를 찾아 클릭한다. 찾으면 True."""
+    nb = app.notebook
+    pump(root)
+    for y in range(1, 40):
+        for x in range(1, nb.winfo_width()):
+            if "close" in nb.identify(x, y) and nb.index(f"@{x},{y}") == index:
+                nb.event_generate("<ButtonPress-1>", x=x, y=y)
+                nb.event_generate("<ButtonRelease-1>", x=x, y=y)
+                pump(root)
+                return True
+    return False
+
+
+def test_tab_has_x_and_delete_choice_deletes(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["tabclose"] = "delete"
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    note_id = app.entries[0].id
+    app.open_note(note_id)
+    assert _click_tab_x(root, app, 0)
+    assert asker.calls[-1][0] == "tabclose"
+    assert app.tabs == {}
+    assert app.entries == []
+    assert not (tmp_path / "vault" / f"{note_id}.snote").exists()
+
+
+def test_tab_x_close_only_keeps_note(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["tabclose"] = "close"
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    app.open_note(app.entries[0].id)
+    assert _click_tab_x(root, app, 0)
+    assert app.tabs == {}
+    assert [e.title for e in app.entries] == ["a"]
+
+
+def test_tab_x_cancel_keeps_tab(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["tabclose"] = None
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    app.open_note(app.entries[0].id)
+    assert _click_tab_x(root, app, 0)
+    assert len(app.tabs) == 1
+
+
+def test_tab_x_close_dirty_asks_to_save(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["tabclose"] = "close"
+    asker.answers["askyesnocancel"] = True
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+    app.current_tab()[1].text.insert("1.0", "keep me")
+    pump(root)
+    assert _click_tab_x(root, app, 0)
+    assert app.tabs == {}
+    note = app.entries[0]
+    assert Vault.unlock(tmp_path / "vault", PW).load_note(note.id).body == "keep me"
+
+
+def test_tab_x_untouched_new_note_closes_without_asking(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+    assert _click_tab_x(root, app, 0)
+    assert app.tabs == {}
+    assert all(kind != "tabclose" for kind, _ in asker.calls)
+
+
+def test_tab_x_dialog_real_buttons(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app._ask = None
+    labels = []
+
+    def look() -> None:
+        dialog = _toplevels(root)[0]
+        buttons = [w for w in dialog.winfo_children()[0].winfo_children()[1].winfo_children()]
+        labels.extend(b.cget("text") for b in buttons)
+        dialog.event_generate("<Escape>")
+
+    root.after(300, look)
+    assert app._confirm("tabclose", "t", "이 노트를 어떻게 할까요?") is None
+    assert labels == ["삭제", "닫기만", "취소"]

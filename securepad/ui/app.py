@@ -32,7 +32,46 @@ DIALOG_BUTTONS: dict[str, tuple[tuple[str, object], ...]] = {
     "askyesno": (("예", True), ("아니요", False)),
     "askyesnocancel": (("예", True), ("아니요", False), ("취소", None)),
     "showerror": (("확인", None),),
+    "tabclose": (("삭제", "delete"), ("닫기만", "close"), ("취소", None)),
 }
+TAB_STYLE = "Closable.TNotebook"
+
+
+def _x_image(master: tk.Misc, color: str) -> tk.PhotoImage:
+    """탭 이름 옆에 그릴 12x12 x 아이콘."""
+    image = tk.PhotoImage(master=master, width=12, height=12)
+    for i in range(2, 10):
+        for x in (i, i + 1, 11 - i, 10 - i):  # 두 대각선, 2픽셀 굵기
+            if 2 <= x <= 9:
+                image.put(color, (x, i))
+    return image
+
+
+def _install_closable_tab_style(root: tk.Misc) -> list[tk.PhotoImage]:
+    """ttk.Notebook 탭에 x(close) 요소를 붙인다. 이미지 참조를 돌려준다 (GC 방지)."""
+    images = [_x_image(root, "#666666"), _x_image(root, "#b00020"), _x_image(root, "#7a0016")]
+    style = ttk.Style(root)
+    try:
+        style.element_create(
+            "close", "image", images[0],
+            ("active", "pressed", "!disabled", images[2]),
+            ("active", "!disabled", images[1]),
+            border=6, sticky="",
+        )
+    except tk.TclError:
+        pass  # 이미 만들어져 있음
+    style.layout(TAB_STYLE, [(f"{TAB_STYLE}.client", {"sticky": "nswe"})])
+    style.layout(f"{TAB_STYLE}.Tab", [
+        (f"{TAB_STYLE}.tab", {"sticky": "nswe", "children": [
+            (f"{TAB_STYLE}.padding", {"side": "top", "sticky": "nswe", "children": [
+                (f"{TAB_STYLE}.focus", {"side": "top", "sticky": "nswe", "children": [
+                    (f"{TAB_STYLE}.label", {"side": "left", "sticky": ""}),
+                    (f"{TAB_STYLE}.close", {"side": "left", "sticky": ""}),
+                ]}),
+            ]}),
+        ]}),
+    ])
+    return images
 IO_ERROR = "파일을 읽거나 쓰지 못했습니다. 폴더 권한이나 다른 프로그램(백신 등)이 파일을 쓰고 있는지 확인하세요"
 
 
@@ -255,10 +294,17 @@ class App:
         self.note_list = tk.Listbox(left, activestyle="none", exportselection=False, width=28)
         self.note_list.pack(fill="both", expand=True)
         self.note_list.bind("<<ListboxSelect>>", self._on_list_select)
+        self.note_list.bind("<Delete>", lambda _e: (self.delete_selected(), "break")[1])
+        self.note_list.bind("<Button-3>", self._show_list_menu)
+        ttk.Label(left, text="노트를 오른쪽 클릭하면 삭제할 수 있습니다", foreground="#666").pack(anchor="w", pady=(4, 0))
         panes.add(left, weight=1)
 
         right = ttk.Frame(panes, padding=6)
-        self.notebook = ttk.Notebook(right)
+        self._tab_images = _install_closable_tab_style(self.root)
+        self.notebook = ttk.Notebook(right, style=TAB_STYLE)
+        self._pressed_tab: int | None = None
+        self.notebook.bind("<ButtonPress-1>", self._on_tab_press, add="+")
+        self.notebook.bind("<ButtonRelease-1>", self._on_tab_release, add="+")
         self.notebook.pack(fill="both", expand=True)
         self.empty_label = ttk.Label(right, text=EMPTY_HINT, foreground="#666")
         self.find_bar = ttk.Frame(right)
@@ -308,7 +354,7 @@ class App:
         file_menu.add_command(label="모두 저장", command=self.save_all)
         file_menu.add_command(label="제목 변경", accelerator="F2", command=self.rename_current)
         file_menu.add_command(label="탭 닫기", accelerator="Ctrl+W", command=self.close_current_tab)
-        file_menu.add_command(label="노트 삭제", command=self.delete_current)
+        file_menu.add_command(label="현재 노트 삭제", command=self.delete_current)
         file_menu.add_separator()
         file_menu.add_command(label="잠금", accelerator="Ctrl+L", command=self.lock)
         file_menu.add_command(label="종료", command=self.quit)
@@ -367,7 +413,8 @@ class App:
 
     def _label(self, tab: Tab) -> str:
         title = tab.note.title or "(제목 없음)"
-        return f"{title} *" if tab.dirty else title
+        label = f"{title} *" if tab.dirty else title
+        return f"{label}  "  # 탭 x 버튼과 간격
 
     def _refresh_tab_label(self, name: str) -> None:
         self.notebook.tab(name, text=self._label(self.tabs[name]))
@@ -505,6 +552,47 @@ class App:
                         return False
         return True
 
+    def _on_tab_press(self, event: tk.Event) -> str | None:
+        if "close" not in self.notebook.identify(event.x, event.y):
+            return None
+        self._pressed_tab = self.notebook.index(f"@{event.x},{event.y}")
+        self.notebook.state(["pressed"])
+        return "break"
+
+    def _on_tab_release(self, event: tk.Event) -> None:
+        pressed, self._pressed_tab = self._pressed_tab, None
+        if pressed is None or not self.notebook.winfo_exists():
+            return
+        self.notebook.state(["!pressed"])
+        if "close" not in self.notebook.identify(event.x, event.y):
+            return
+        if self.notebook.index(f"@{event.x},{event.y}") == pressed:
+            self.on_tab_x(self.notebook.tabs()[pressed])
+
+    def on_tab_x(self, name: str) -> None:
+        """탭 x: 삭제 / 닫기만 / 취소를 고르게 한다."""
+        tab = self.tabs.get(name)
+        if tab is None:
+            return
+        if self._is_untouched_new(tab):
+            self._close_tab_now(name)  # 아무것도 안 쓴 새 노트는 묻지 않고 닫는다
+            return
+        choice = self._confirm(
+            "tabclose",
+            APP_TITLE,
+            "이 노트를 어떻게 할까요?\n삭제하면 되돌릴 수 없습니다.",
+        )
+        if name not in self.tabs:
+            return  # 대화상자가 떠 있는 동안 잠김
+        if choice == "delete":
+            if tab.note.id is None:
+                self._close_tab_now(name)
+            else:
+                self._delete_now(tab.note.id)
+        elif choice == "close" and self._confirm_discard([tab]) and name in self.tabs:
+            self._close_tab_now(name)
+            self.refresh_list()
+
     def close_current_tab(self) -> None:
         current = self.current_tab()
         if current is None:
@@ -551,24 +639,64 @@ class App:
         if current is None:
             return
         name, tab = current
-        if not self._confirm("askyesno", APP_TITLE, "현재 노트를 삭제할까요? 되돌릴 수 없습니다."):
+        if tab.note.id is None:
+            # 저장한 적 없는 새 노트: 파일이 없으므로 탭만 닫는다
+            if self._confirm("askyesno", APP_TITLE, "저장하지 않은 새 노트를 삭제할까요?") and name in self.tabs:
+                self._close_tab_now(name)
             return
-        if self.vault is None or name not in self.tabs:
+        self.delete_note(tab.note.id)
+
+    def delete_selected(self) -> None:
+        """노트 목록에서 선택한 노트를 지운다 (Delete 키, 오른쪽 클릭 메뉴)."""
+        selection = self.note_list.curselection()
+        if selection:
+            self.delete_note(self.entries[selection[0]].id)
+
+    def delete_note(self, note_id: str) -> None:
+        if not self._confirm("askyesno", APP_TITLE, "선택한 노트를 삭제할까요? 되돌릴 수 없습니다."):
+            return
+        self._delete_now(note_id)
+
+    def _delete_now(self, note_id: str) -> None:
+        if self.vault is None:
             return  # 대화상자가 떠 있는 동안 잠김
-        if tab.note.id is not None:
-            try:
-                self.vault.delete_note(tab.note.id)
-            except VaultError as exc:
-                self._error(str(exc))
-                return
-            except OSError:
-                self._error(IO_ERROR)
-                return
+        try:
+            self.vault.delete_note(note_id)
+        except VaultError as exc:
+            self._error(str(exc))
+            return
+        except OSError:
+            self._error(IO_ERROR)
+            return
+        open_tab = self._tab_for_note(note_id)
+        if open_tab is not None:
+            self._close_tab_now(open_tab)
+        self.refresh_list()
+        self._set_status("노트를 삭제했습니다")
+
+    def _close_tab_now(self, name: str) -> None:
         self.notebook.forget(name)
         self.root.nametowidget(name).destroy()
         del self.tabs[name]
-        self.refresh_list()
-        self._set_status("노트를 삭제했습니다")
+        self._update_empty_state()
+
+    def _show_list_menu(self, event: tk.Event) -> str:
+        index = self.note_list.nearest(event.y)
+        if index < 0 or index >= len(self.entries):
+            return "break"
+        self.note_list.selection_clear(0, "end")
+        self.note_list.selection_set(index)
+        self.note_list.activate(index)
+        note_id = self.entries[index].id
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="열기", command=lambda: self.open_note(note_id))
+        menu.add_command(label="삭제", accelerator="Del", command=lambda: self.delete_note(note_id))
+        self.list_menu = menu
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
 
     # ---- 찾기 -----------------------------------------------------------------
     def show_find(self) -> None:
