@@ -172,7 +172,7 @@ class Vault:
 
     # ---- 생성 / 열기 / 잠금 -------------------------------------------------
     @classmethod
-    def create(cls, path: str | os.PathLike[str], password: str, confirm: str) -> "Vault":
+    def create(cls, path: str | os.PathLike[str], password: str, confirm: str) -> Vault:
         root = Path(path)
         _check_new_password(password, confirm)
         if is_vault(root):
@@ -184,7 +184,7 @@ class Vault:
         return cls(root, key)
 
     @classmethod
-    def unlock(cls, path: str | os.PathLike[str], password: str) -> "Vault":
+    def unlock(cls, path: str | os.PathLike[str], password: str) -> Vault:
         root = Path(path)
         _recover_rekey(root)
         params, verifier = _read_header(root)

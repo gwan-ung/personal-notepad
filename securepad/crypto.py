@@ -26,7 +26,7 @@ class KdfParams:
     p: int = 1
 
     @classmethod
-    def generate(cls) -> "KdfParams":
+    def generate(cls) -> KdfParams:
         return cls(salt=os.urandom(SALT_BYTES))
 
 

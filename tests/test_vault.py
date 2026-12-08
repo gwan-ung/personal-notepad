@@ -62,7 +62,7 @@ def test_tc04_unlock_right_and_wrong(opened: Vault, vault_dir: Path) -> None:
 def test_tc05_no_plaintext_on_disk(opened: Vault, vault_dir: Path) -> None:
     opened.save_note(Note(None, "운영DB", "pw=Secr3t!"))
     data = all_bytes(vault_dir)
-    assert "운영DB".encode("utf-8") not in data
+    assert "운영DB".encode() not in data
     assert b"Secr3t" not in data
     assert "운영DB".encode("utf-16-le") not in data
 
