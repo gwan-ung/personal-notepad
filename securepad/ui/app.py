@@ -255,6 +255,9 @@ class App:
         self.note_list = tk.Listbox(left, activestyle="none", exportselection=False, width=28)
         self.note_list.pack(fill="both", expand=True)
         self.note_list.bind("<<ListboxSelect>>", self._on_list_select)
+        self.note_list.bind("<Delete>", lambda _e: (self.delete_selected(), "break")[1])
+        self.note_list.bind("<Button-3>", self._show_list_menu)
+        ttk.Label(left, text="노트를 오른쪽 클릭하면 삭제할 수 있습니다", foreground="#666").pack(anchor="w", pady=(4, 0))
         panes.add(left, weight=1)
 
         right = ttk.Frame(panes, padding=6)
@@ -308,7 +311,7 @@ class App:
         file_menu.add_command(label="모두 저장", command=self.save_all)
         file_menu.add_command(label="제목 변경", accelerator="F2", command=self.rename_current)
         file_menu.add_command(label="탭 닫기", accelerator="Ctrl+W", command=self.close_current_tab)
-        file_menu.add_command(label="노트 삭제", command=self.delete_current)
+        file_menu.add_command(label="현재 노트 삭제", command=self.delete_current)
         file_menu.add_separator()
         file_menu.add_command(label="잠금", accelerator="Ctrl+L", command=self.lock)
         file_menu.add_command(label="종료", command=self.quit)
@@ -551,24 +554,61 @@ class App:
         if current is None:
             return
         name, tab = current
-        if not self._confirm("askyesno", APP_TITLE, "현재 노트를 삭제할까요? 되돌릴 수 없습니다."):
+        if tab.note.id is None:
+            # 저장한 적 없는 새 노트: 파일이 없으므로 탭만 닫는다
+            if self._confirm("askyesno", APP_TITLE, "저장하지 않은 새 노트를 삭제할까요?") and name in self.tabs:
+                self._close_tab_now(name)
             return
-        if self.vault is None or name not in self.tabs:
+        self.delete_note(tab.note.id)
+
+    def delete_selected(self) -> None:
+        """노트 목록에서 선택한 노트를 지운다 (Delete 키, 오른쪽 클릭 메뉴)."""
+        selection = self.note_list.curselection()
+        if selection:
+            self.delete_note(self.entries[selection[0]].id)
+
+    def delete_note(self, note_id: str) -> None:
+        if not self._confirm("askyesno", APP_TITLE, "선택한 노트를 삭제할까요? 되돌릴 수 없습니다."):
+            return
+        if self.vault is None:
             return  # 대화상자가 떠 있는 동안 잠김
-        if tab.note.id is not None:
-            try:
-                self.vault.delete_note(tab.note.id)
-            except VaultError as exc:
-                self._error(str(exc))
-                return
-            except OSError:
-                self._error(IO_ERROR)
-                return
+        try:
+            self.vault.delete_note(note_id)
+        except VaultError as exc:
+            self._error(str(exc))
+            return
+        except OSError:
+            self._error(IO_ERROR)
+            return
+        open_tab = self._tab_for_note(note_id)
+        if open_tab is not None:
+            self._close_tab_now(open_tab)
+        self.refresh_list()
+        self._set_status("노트를 삭제했습니다")
+
+    def _close_tab_now(self, name: str) -> None:
         self.notebook.forget(name)
         self.root.nametowidget(name).destroy()
         del self.tabs[name]
-        self.refresh_list()
-        self._set_status("노트를 삭제했습니다")
+        self._update_empty_state()
+
+    def _show_list_menu(self, event: tk.Event) -> str:
+        index = self.note_list.nearest(event.y)
+        if index < 0 or index >= len(self.entries):
+            return "break"
+        self.note_list.selection_clear(0, "end")
+        self.note_list.selection_set(index)
+        self.note_list.activate(index)
+        note_id = self.entries[index].id
+        menu = tk.Menu(self.root, tearoff=False)
+        menu.add_command(label="열기", command=lambda: self.open_note(note_id))
+        menu.add_command(label="삭제", accelerator="Del", command=lambda: self.delete_note(note_id))
+        self.list_menu = menu
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
 
     # ---- 찾기 -----------------------------------------------------------------
     def show_find(self) -> None:

@@ -551,3 +551,67 @@ def test_shortcuts_blocked_while_modal_open(root: tk.Tk, tmp_path: Path) -> None
     root.after(300, during)
     app.rename_current()
     assert counts == [(1, 1, 1)]
+
+
+def test_delete_from_list_with_delete_key(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1"), Note(None, "b", "2")])
+    target = app.entries[0]
+    app.open_note(target.id)  # 열린 탭도 함께 닫혀야 함
+    app.note_list.selection_set(0)
+    app.note_list.focus_set()
+    app.note_list.event_generate("<Delete>")
+    pump(root)
+    assert [e.title for e in app.entries] == [t for t in ("a", "b") if t != target.title]
+    assert app._tab_for_note(target.id) is None
+    assert not (tmp_path / "vault" / f"{target.id}.snote").exists()
+
+
+def test_delete_from_list_cancel_keeps_note(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = False
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    app.note_list.selection_set(0)
+    app.delete_selected()
+    assert len(app.entries) == 1
+
+
+def test_context_menu_offers_delete(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
+    pump(root)
+    root.after(200, lambda: app.list_menu.unpost())
+    app.note_list.event_generate("<Button-3>", x=10, y=5, rootx=50, rooty=50)
+    labels = [app.list_menu.entrycget(i, "label") for i in range(app.list_menu.index("end") + 1)]
+    assert labels == ["열기", "삭제"]
+    app.list_menu.invoke(1)
+    pump(root)
+    assert app.entries == []
+
+
+def test_corrupted_note_can_be_deleted_from_list(root: tk.Tk, tmp_path: Path) -> None:
+    vault = Vault.create(tmp_path / "vault", PW, PW)
+    bad = vault.save_note(Note(None, "bad", "x"))
+    path = tmp_path / "vault" / f"{bad.id}.snote"
+    path.write_bytes(path.read_bytes()[:-1] + b"\x00")
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = make_app(root, tmp_path, asker)
+    app.form_entries[0].insert(0, PW)
+    app.form_submit()
+    assert app.entries[0].corrupted
+    app.note_list.selection_set(0)
+    app.delete_selected()
+    assert app.entries == []
+    assert not path.exists()
+
+
+def test_delete_unsaved_new_note_closes_tab(root: tk.Tk, tmp_path: Path) -> None:
+    asker = Asker()
+    asker.answers["askyesno"] = True
+    app = unlocked_app(root, tmp_path, asker)
+    app.new_note()
+    app.delete_current()
+    assert app.tabs == {}
