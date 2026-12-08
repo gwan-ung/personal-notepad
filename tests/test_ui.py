@@ -560,8 +560,10 @@ def test_delete_from_list_with_delete_key(root: tk.Tk, tmp_path: Path) -> None:
     target = app.entries[0]
     app.open_note(target.id)  # 열린 탭도 함께 닫혀야 함
     app.note_list.selection_set(0)
-    app.note_list.focus_set()
-    app.note_list.event_generate("<Delete>")
+    # Windows는 같은 프로세스에서 두 번째로 만든 창에 키보드 포커스를 주지 않아 키 이벤트가 전달되지 않는다.
+    # 그래서 Delete 키 바인딩이 있는지 확인하고, 바인딩이 부르는 경로를 직접 실행한다.
+    assert app.note_list.bind("<Delete>")
+    app.delete_selected()
     pump(root)
     assert [e.title for e in app.entries] == [t for t in ("a", "b") if t != target.title]
     assert app._tab_for_note(target.id) is None
