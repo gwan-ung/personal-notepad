@@ -134,6 +134,9 @@ class App:
         try:
             dialog.wait_visibility()
             dialog.grab_set()
+            # Windows는 다른 창에 있던 포커스를 새 창으로 넘겨주지 않을 수 있어 강제로 가져온다
+            target = getattr(body, "initial_focus", None) or dialog
+            target.focus_force()
         except tk.TclError:
             pass  # 보이기 전에 닫힘(잠금 등)
         if dialog.winfo_exists():
@@ -152,9 +155,11 @@ class App:
             for i, (label, value) in enumerate(buttons):
                 button = ttk.Button(row, text=label, command=lambda v=value: finish(v))
                 button.pack(side="left", padx=4)
-                button.bind("<Return>", lambda _e, v=value: finish(v))
+                # 초점이 있는 버튼의 Enter는 그 버튼 값. "break"로 창 전체 Enter(첫 버튼)와 겹치지 않게 한다
+                button.bind("<Return>", lambda _e, v=value: (finish(v), "break")[1])
                 if i == 0:
-                    button.focus_set()  # Enter = 첫 버튼(예/확인)
+                    body.initial_focus = button  # type: ignore[attr-defined]
+            body.winfo_toplevel().bind("<Return>", lambda _e: finish(buttons[0][1]))  # Enter = 첫 버튼(예/확인)
             return buttons[-1][1]  # Escape·창 닫기 = 마지막 버튼(취소/아니요/확인)
 
         return self._modal(title, build)
@@ -527,7 +532,7 @@ class App:
                 entry.insert(0, tab.note.title)
                 entry.select_range(0, "end")
                 entry.pack(pady=(4, 10))
-                entry.focus_set()
+                body.initial_focus = entry  # type: ignore[attr-defined]
                 entry.bind("<Return>", lambda _e: finish(entry.get()))
                 entry.bind("<Escape>", lambda _e: finish(None))
                 ttk.Button(body, text="확인", command=lambda: finish(entry.get())).pack()

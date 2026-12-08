@@ -508,9 +508,8 @@ def test_confirm_dialog_keyboard(root: tk.Tk, tmp_path: Path, key: str, expected
     result = []
 
     def press() -> None:
-        dialog = _toplevels(root)[0]
-        target = dialog.focus_get() if key == "<Return>" else dialog
-        target.event_generate(key)
+        # OS 포커스와 무관하게 대화상자 창에 키를 보낸다 (Windows는 백그라운드 창에 포커스를 주지 않음)
+        _toplevels(root)[0].event_generate(key)
 
     root.after(300, press)
     result.append(app._confirm("askyesno", "t", "진행할까요?"))
@@ -525,8 +524,11 @@ def test_confirm_dialog_focuses_first_button(root: tk.Tk, tmp_path: Path) -> Non
 
     def check() -> None:
         dialog = _toplevels(root)[0]
-        seen.append(str(dialog.focus_get().cget("text")))
-        dialog.event_generate("<Escape>")
+        try:
+            widget = dialog.focus_lastfor()  # 창이 활성화되면 초점을 받을 위젯
+            seen.append(str(widget.cget("text")) if widget.winfo_class() == "TButton" else widget.winfo_class())
+        finally:
+            dialog.event_generate("<Escape>")
 
     root.after(300, check)
     app._confirm("askyesnocancel", "t", "저장할까요?")
