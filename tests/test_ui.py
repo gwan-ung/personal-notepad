@@ -577,13 +577,16 @@ def test_delete_from_list_cancel_keeps_note(root: tk.Tk, tmp_path: Path) -> None
     assert len(app.entries) == 1
 
 
-def test_context_menu_offers_delete(root: tk.Tk, tmp_path: Path) -> None:
+def test_context_menu_offers_delete(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     asker = Asker()
     asker.answers["askyesno"] = True
     app = unlocked_app(root, tmp_path, asker, notes=[Note(None, "a", "1")])
     pump(root)
-    root.after(200, lambda: app.list_menu.unpost())
+    popups = []
+    # Windows의 tk_popup은 메뉴가 닫힐 때까지 돌아오지 않으므로 띄우는 동작만 기록한다
+    monkeypatch.setattr(tk.Menu, "tk_popup", lambda self, x, y, entry="": popups.append((x, y)))
     app.note_list.event_generate("<Button-3>", x=10, y=5, rootx=50, rooty=50)
+    assert popups == [(50, 50)]
     labels = [app.list_menu.entrycget(i, "label") for i in range(app.list_menu.index("end") + 1)]
     assert labels == ["열기", "삭제"]
     app.list_menu.invoke(1)
