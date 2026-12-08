@@ -337,3 +337,15 @@ def test_threshold_save_1mb(opened: Vault) -> None:
     elapsed = time.perf_counter() - start
     print(f"save 1MB {elapsed:.3f}s")
     assert elapsed <= 1.0
+
+
+def test_lone_surrogate_round_trip(opened: Vault, vault_dir: Path) -> None:
+    body = "secret-aaa\ud83d tail"  # 이모지 절반만 남은 본문
+    saved = opened.save_note(Note(None, "t", body))
+    assert Vault.unlock(vault_dir, PW).load_note(saved.id).body == body
+
+
+def test_deeply_nested_header_is_reported(opened: Vault, vault_dir: Path) -> None:
+    (vault_dir / "vault.json").write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+    with pytest.raises(v.VaultError, match="헤더"):
+        Vault.unlock(vault_dir, PW)

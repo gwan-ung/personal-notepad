@@ -174,3 +174,40 @@ def test_guard_retries_when_clipboard_busy() -> None:
     sched.run_all()  # 2차 실패
     sched.run_all()  # 3차 성공
     assert backend.content is None
+
+
+def test_guard_notifies_after_giving_up() -> None:
+    backend, sched = FakeBackend(), FakeScheduler()
+    failures = []
+
+    def always_busy() -> None:
+        raise OSError("busy")
+
+    backend.clear = always_busy  # type: ignore[method-assign]
+    guard = ClipboardGuard(backend, sched, 30, on_fail=lambda: failures.append(1))
+    guard.copy("secret")
+    for _ in range(62):
+        sched.run_all()
+    assert failures == [1]
+    assert sched.jobs == []
+
+
+def test_guard_clear_or_retry_schedules_retry() -> None:
+    backend, sched = FakeBackend(), FakeScheduler()
+    busy = {"left": 1}
+    real_clear = backend.clear
+
+    def flaky() -> None:
+        if busy["left"]:
+            busy["left"] -= 1
+            raise OSError("busy")
+        real_clear()
+
+    backend.clear = flaky  # type: ignore[method-assign]
+    guard = ClipboardGuard(backend, sched, 30)
+    guard.copy("secret")
+    sched.jobs.clear()  # 30초 타이머는 무시
+    guard.clear_or_retry()
+    assert backend.content == "secret"
+    sched.run_all()
+    assert backend.content is None

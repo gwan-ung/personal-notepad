@@ -73,6 +73,7 @@ class App:
             clipboard_backend or default_backend(root),
             lambda ms, fn: root.after(ms, fn),
             self.settings.clipboard_seconds,
+            on_fail=self._clipboard_failed,
         )
         self._content: ttk.Frame | None = None
         self._dialogs: list[tk.Toplevel] = []
@@ -92,6 +93,13 @@ class App:
         else:
             self.show_setup()
 
+    def _clipboard_failed(self) -> None:
+        message = "클립보드를 지우지 못했습니다. 다른 프로그램이 클립보드를 쓰고 있습니다. 직접 다른 내용을 복사해 덮어쓰세요"
+        if self.screen == "editor":
+            self._set_status(message)
+        elif self.screen == "unlock" and self.form_error.winfo_exists():
+            self.form_error.config(text=message)
+
     def _detect_surrogates(self) -> bool:
         """Tk가 BMP 밖 문자(이모지)를 2칸으로 세는지 확인한다 (Tcl 8.6은 2칸)."""
         probe = tk.Text(self.root)
@@ -109,7 +117,7 @@ class App:
         self._content.pack(fill="both", expand=True)
         return self._content
 
-    def _modal(self, title: str, build: Callable[[ttk.Frame, Callable[[object], None]], None]) -> object:
+    def _modal(self, title: str, build: Callable[[ttk.Frame, Callable[[object], None]], object]) -> object:
         """잠금 시 함께 닫히는 자체 대화상자. 닫히면(잠금 포함) None을 돌려준다."""
         dialog = self._new_dialog(title)
         result: list[object] = [None]
@@ -120,10 +128,16 @@ class App:
 
         body = ttk.Frame(dialog, padding=16)
         body.pack()
-        build(body, finish)
-        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
-        dialog.grab_set()
-        self.root.wait_window(dialog)
+        cancel_value = build(body, finish)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: finish(cancel_value))
+        dialog.bind("<Escape>", lambda _e: finish(cancel_value))
+        try:
+            dialog.wait_visibility()
+            dialog.grab_set()
+        except tk.TclError:
+            pass  # 보이기 전에 닫힘(잠금 등)
+        if dialog.winfo_exists():
+            self.root.wait_window(dialog)
         return result[0]
 
     def _confirm(self, kind: str, title: str, message: str) -> object:
@@ -134,8 +148,14 @@ class App:
             ttk.Label(body, text=message, wraplength=360, justify="left").pack(pady=(0, 12))
             row = ttk.Frame(body)
             row.pack()
-            for label, value in DIALOG_BUTTONS[kind]:
-                ttk.Button(row, text=label, command=lambda v=value: finish(v)).pack(side="left", padx=4)
+            buttons = DIALOG_BUTTONS[kind]
+            for i, (label, value) in enumerate(buttons):
+                button = ttk.Button(row, text=label, command=lambda v=value: finish(v))
+                button.pack(side="left", padx=4)
+                button.bind("<Return>", lambda _e, v=value: finish(v))
+                if i == 0:
+                    button.focus_set()  # Enter = 첫 버튼(예/확인)
+            return buttons[-1][1]  # Escape·창 닫기 = 마지막 버튼(취소/아니요/확인)
 
         return self._modal(title, build)
 
@@ -260,13 +280,20 @@ class App:
             "<F2>": self.rename_current,
         }
         for seq, fn in keys.items():
-            frame.bind_all(seq, lambda _e, fn=fn: (fn(), "break")[1])
+            frame.bind_all(seq, lambda _e, fn=fn: self._shortcut(fn))
         frame.bind("<Destroy>", lambda _e: [self.root.unbind_all(s) for s in keys], add="+")
 
         self.idle.timeout_seconds = self.settings.lock_minutes * 60
         self.idle.touch()
         self._schedule_idle_check()  # 목록 읽기가 실패해도 자동 잠금은 먼저 켜 둔다
         self.refresh_list()
+
+    def _shortcut(self, fn: Callable[[], object]) -> str:
+        """대화상자가 떠 있는 동안에는 잠금(Ctrl+L) 외 단축키를 막는다."""
+        modal_open = any(d.winfo_exists() for d in self._dialogs)
+        if not modal_open or fn == self.lock:
+            fn()
+        return "break"
 
     def _build_menu(self) -> None:
         menu = tk.Menu(self.root)
@@ -445,7 +472,7 @@ class App:
             if tab.dirty:
                 try:
                     self._save_tab(name)
-                except (OSError, VaultError):
+                except Exception:  # noqa: BLE001 - 잠금이 어떤 저장 오류에도 막히지 않도록 모두 실패로 기록
                     failed.append(tab.note.title)
         if self.screen == "editor" and self.vault and not self.vault.is_locked:
             self.refresh_list()
@@ -634,7 +661,12 @@ class App:
     def lock(self, auto: bool = False) -> None:
         if self.screen != "editor" or self.vault is None:
             return
-        failed = self.save_all()
+        try:
+            failed = self.save_all()
+        except Exception:
+            if not auto:
+                raise
+            failed = ["(알 수 없는 오류)"]  # 자동 잠금은 어떤 오류에도 잠가야 한다
         if failed and not auto:
             self._error(f"저장하지 못한 노트가 있어 잠그지 않았습니다: {', '.join(failed)}")
             return
@@ -646,7 +678,7 @@ class App:
         """어떤 오류가 나도 볼트를 잠그고 잠금 화면으로 간다 (fail-closed)."""
         try:
             self._close_dialogs()
-            self.clipboard.clear_now()
+            self.clipboard.clear_or_retry()
         except (OSError, UnicodeError, tk.TclError):
             pass
         finally:

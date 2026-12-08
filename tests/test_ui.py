@@ -460,3 +460,92 @@ def test_auto_lock_discards_empty_new_note(root: tk.Tk, tmp_path: Path) -> None:
     app.new_note()
     app.lock(auto=True)
     assert Vault.unlock(tmp_path / "vault", PW).list_notes() == []
+
+
+def test_auto_lock_with_lone_surrogate_body(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), idle_check_ms=50)
+    app.new_note()
+    tab = app.current_tab()[1]
+    tab.text.insert("1.0", "secret-aaa\U0001F600")
+    tab.text.delete("1.11")  # Tk 8.6: 이모지 절반 삭제
+    pump(root)
+    now = [1000.0]
+    app.idle._clock = lambda: now[0]
+    app.idle.touch()
+    now[0] += 601
+    pump(root, 0.3)
+    assert app.screen == "unlock"
+    assert "secret-aaa" not in widget_text(root)
+
+
+def test_auto_lock_even_if_save_raises_unexpected(root: tk.Tk, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app = unlocked_app(root, tmp_path, Asker(), idle_check_ms=50)
+    app.new_note()
+    app.current_tab()[1].text.insert("1.0", "secret-bbb")
+
+    def boom(_self: Vault, _note: Note) -> Note:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(Vault, "save_note", boom)
+    now = [1000.0]
+    app.idle._clock = lambda: now[0]
+    app.idle.touch()
+    now[0] += 601
+    pump(root, 0.3)
+    assert app.screen == "unlock"
+    assert "secret-bbb" not in widget_text(root)
+    assert app.pending_warning
+
+
+def _toplevels(root: tk.Tk) -> list:
+    return [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]
+
+
+@pytest.mark.parametrize(("key", "expected"), [("<Return>", True), ("<Escape>", False)])
+def test_confirm_dialog_keyboard(root: tk.Tk, tmp_path: Path, key: str, expected: bool) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app._ask = None
+    result = []
+
+    def press() -> None:
+        dialog = _toplevels(root)[0]
+        target = dialog.focus_get() if key == "<Return>" else dialog
+        target.event_generate(key)
+
+    root.after(300, press)
+    result.append(app._confirm("askyesno", "t", "진행할까요?"))
+    assert result == [expected]
+    assert _toplevels(root) == []
+
+
+def test_confirm_dialog_focuses_first_button(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app._ask = None
+    seen = []
+
+    def check() -> None:
+        dialog = _toplevels(root)[0]
+        seen.append(str(dialog.focus_get().cget("text")))
+        dialog.event_generate("<Escape>")
+
+    root.after(300, check)
+    app._confirm("askyesnocancel", "t", "저장할까요?")
+    assert seen == ["예"]
+
+
+def test_shortcuts_blocked_while_modal_open(root: tk.Tk, tmp_path: Path) -> None:
+    app = unlocked_app(root, tmp_path, Asker())
+    app.new_note()
+    app._ask = None
+    counts = []
+
+    def during() -> None:
+        before = len(app.tabs)
+        app._shortcut(app.new_note)
+        app._shortcut(app.rename_current)
+        counts.append((before, len(app.tabs), len(_toplevels(root))))
+        _toplevels(root)[0].event_generate("<Escape>")
+
+    root.after(300, during)
+    app.rename_current()
+    assert counts == [(1, 1, 1)]

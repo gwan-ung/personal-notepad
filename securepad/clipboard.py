@@ -144,8 +144,10 @@ class ClipboardGuard:
         backend: ClipboardBackend,
         schedule: Callable[[int, Callable[[], None]], Any],
         seconds: int,
+        on_fail: Callable[[], None] | None = None,
     ) -> None:
         self._backend = backend
+        self._on_fail = on_fail
         self._schedule = schedule
         self.seconds = seconds
         self._token: Any = None
@@ -166,6 +168,17 @@ class ClipboardGuard:
             # 다른 프로그램이 클립보드를 잡고 있음: 1초 뒤 다시 시도 (최대 1분)
             if attempt < 60:
                 self._schedule(1000, lambda: self._expire(generation, attempt + 1))
+            elif self._on_fail is not None:
+                self._on_fail()
+
+    def clear_or_retry(self) -> None:
+        """잠금 시 호출. 지금 못 지우면 1초 간격 재시도를 예약한다."""
+        try:
+            self.clear_now()
+        except OSError:
+            self._generation += 1
+            generation = self._generation
+            self._schedule(1000, lambda: self._expire(generation, 1))
 
     def clear_now(self) -> None:
         """잠금·종료 시 호출. 우리가 넣은 내용이 그대로일 때만 지운다."""

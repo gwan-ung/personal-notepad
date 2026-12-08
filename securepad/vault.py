@@ -169,7 +169,7 @@ def _read_header(root: Path) -> tuple[crypto.KdfParams, bytes]:
         if len(params.salt) < crypto.SALT_BYTES:
             raise ValueError("salt too short")
         verifier = _b64d(header["verifier"])
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         raise VaultError("볼트 헤더 파일이 손상되었습니다") from exc
     return params, verifier
 
@@ -270,7 +270,7 @@ class Vault:
         payload = json.dumps(
             {"title": note.title, "body": note.body, "updated_at": note.updated_at},
             ensure_ascii=False,
-        ).encode("utf-8")
+        ).encode("utf-8", errors="surrogatepass")  # 짝 없는 서로게이트도 저장 가능
         return NOTE_MAGIC + crypto.encrypt(key, payload, _note_aad(note_id))
 
     @staticmethod
@@ -279,7 +279,7 @@ class Vault:
             raise Corrupted()
         try:
             payload = crypto.decrypt(key, blob[len(NOTE_MAGIC):], _note_aad(note_id))
-            data = json.loads(payload.decode("utf-8"))
+            data = json.loads(payload.decode("utf-8", errors="surrogatepass"))
             return Note(
                 id=note_id,
                 title=str(data["title"]),
