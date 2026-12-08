@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+# 사용자 데이터는 저장소에 올리지 않는다
+vault/
+settings.json
+vault.lock
