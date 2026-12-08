@@ -1,6 +1,6 @@
 # Sprint Contract — 개인용 보안 노트패드 v1 — 2026-12-08
 
-상태: 초안 (사용자 sign-off 대기)
+상태: sign-off 완료 (2026-12-08, 김관웅)
 근거: `.claude/harness/spec.md`
 
 ## 목표 (1문장)
